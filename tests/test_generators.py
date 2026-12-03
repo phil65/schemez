@@ -1,5 +1,8 @@
 """Test data generation from JSON schema."""
 
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, TypeAdapter
 import pytest
 
 from schemez.generators import SchemaDataGenerator
@@ -10,3 +13,49 @@ def test_falsy_const_is_used(const: object) -> None:
     generator = SchemaDataGenerator({"const": const})
     assert generator.generate() == const
     assert generator.generate_maximal() == const
+
+
+class _Leaf(BaseModel):
+    type: Literal["leaf"] = "leaf"
+    name: str
+
+
+class _Pair(BaseModel):
+    type: Literal["pair"] = "pair"
+    left: _Node
+    right: _Node
+
+
+type _Node = Annotated[_Leaf | _Pair, Field(discriminator="type")]
+
+
+def test_recursive_discriminated_unions_generate_valid_data() -> None:
+    """Pydantic writes discriminated unions as `oneOf`; recursive members must terminate."""
+    schema = _Pair.model_json_schema()
+    assert "oneOf" in schema["$defs"]["_Node"]
+    for seed in range(5):
+        generator = SchemaDataGenerator(schema, seed=seed)
+        for data in (generator.generate(), generator.generate_maximal()):
+            # The discriminator is emitted although it has a default (not "required").
+            assert data["type"] == "pair"
+            assert data["left"]["type"] == "leaf"
+            _Pair.model_validate(data)
+    TypeAdapter(_Node).validate_python(SchemaDataGenerator(_Leaf.model_json_schema()).generate())
+
+
+def test_schema_without_finite_instance_is_a_clear_error() -> None:
+    loop = {
+        "type": "object",
+        "properties": {"child": {"$ref": "#/$defs/Loop"}},
+        "required": ["child"],
+    }
+    schema = {"$ref": "#/$defs/Loop", "$defs": {"Loop": loop}}
+    with pytest.raises(ValueError, match="no finite instance"):
+        SchemaDataGenerator(schema).generate()
+    union_loop = {"oneOf": [{"$ref": "#/$defs/Loop"}]}
+    schema = {
+        "$ref": "#/$defs/Loop",
+        "$defs": {"Loop": {**loop, "properties": {"child": union_loop}}},
+    }
+    with pytest.raises(ValueError, match="no finite instance"):
+        SchemaDataGenerator(schema).generate_maximal()

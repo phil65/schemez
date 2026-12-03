@@ -43,6 +43,11 @@ class SchemaDataGenerator:
         self.schema = schema
         self.defs = schema.get("$defs", {})
         self.seed = seed
+        # `$defs` being expanded right now, and the `$defs` each one can reach: union options
+        # that lead back into an expanding definition are skipped, so recursive schemas
+        # (e.g. a config union whose members contain the union) terminate.
+        self._expanding: list[str] = []
+        self._reachable = _reachable_defs(self.defs)
 
     def generate(self) -> Any:
         """Generate data that matches the JSON schema.
@@ -100,10 +105,10 @@ class SchemaDataGenerator:
         if examples := schema.get("examples"):
             return examples[self.seed % len(examples)]
         if ref := schema.get("$ref"):
-            key = re.sub(r"^#/\$defs/", "", ref)
-            return self._gen_any(self.defs[key])
-        if any_of := schema.get("anyOf"):
-            return self._gen_any(any_of[self.seed % len(any_of)])
+            return self._expand_ref(ref, maximal=False)
+        # `oneOf` is how pydantic writes discriminated unions
+        if options := schema.get("anyOf") or schema.get("oneOf"):
+            return self._gen_any(self._pick(options, maximal=False))
 
         match schema.get("type"):
             case None:
@@ -145,11 +150,10 @@ class SchemaDataGenerator:
             # For maximal, pick the last example
             return examples[-1]
         if ref := schema.get("$ref"):
-            key = re.sub(r"^#/\$defs/", "", ref)
-            return self._gen_any_maximal(self.defs[key])
-        if any_of := schema.get("anyOf"):
+            return self._expand_ref(ref, maximal=True)
+        if options := schema.get("anyOf") or schema.get("oneOf"):
             # Pick the last option for maximal
-            return self._gen_any_maximal(any_of[-1])
+            return self._gen_any_maximal(self._pick(options, maximal=True))
 
         match schema.get("type"):
             case None:
@@ -185,7 +189,9 @@ class SchemaDataGenerator:
 
         if properties := schema.get("properties"):
             for key, value in properties.items():
-                if key in required:
+                # Consts too: a discriminator with a default is not required, but a union
+                # member cannot be told apart without it.
+                if key in required or "const" in value:
                     data[key] = self._gen_any(value)
 
         if addition_props := schema.get("additionalProperties"):
@@ -201,12 +207,14 @@ class SchemaDataGenerator:
 
     def _object_gen_maximal(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Generate maximal data for a JSON Schema object."""
+        required = set(schema.get("required", []))
         data: dict[str, Any] = {}
 
         if properties := schema.get("properties"):
-            # Generate ALL properties for maximal
+            # Generate all properties, except optional ones that would recurse forever
             for key, value in properties.items():
-                data[key] = self._gen_any_maximal(value)
+                if key in required or self._terminates(value):
+                    data[key] = self._gen_any_maximal(value)
 
         if addition_props := schema.get("additionalProperties"):
             add_prop_key = "example_name"
@@ -218,6 +226,35 @@ class SchemaDataGenerator:
                 data[add_prop_key] = self._gen_any_maximal(addition_props)
 
         return data
+
+    def _expand_ref(self, ref: str, *, maximal: bool) -> Any:
+        key = _def_key(ref)
+        if key in self._expanding:
+            msg = f"Schema has no finite instance: {key!r} requires itself"
+            raise ValueError(msg)
+        self._expanding.append(key)
+        try:
+            if maximal:
+                return self._gen_any_maximal(self.defs[key])
+            return self._gen_any(self.defs[key])
+        finally:
+            self._expanding.pop()
+
+    def _terminates(self, schema: dict[str, Any]) -> bool:
+        """Whether generating `schema` cannot lead back into a definition being expanded."""
+        refs = _refs_in(schema)
+        for key in list(refs):
+            refs |= self._reachable.get(key, set())
+        return refs.isdisjoint(self._expanding)
+
+    def _pick(self, options: list[dict[str, Any]], *, maximal: bool) -> dict[str, Any]:
+        """Choose a union option (the last one for maximal data), skipping recursive ones."""
+        candidates = [option for option in options if self._terminates(option)]
+        if not candidates:
+            expanding = ", ".join(self._expanding)
+            msg = f"Schema has no finite instance: every union option recurses into {expanding}"
+            raise ValueError(msg)
+        return candidates[-1] if maximal else candidates[self.seed % len(candidates)]
 
     def _array_gen(self, schema: dict[str, Any]) -> list[Any]:
         """Generate an array from a JSON Schema array type."""
@@ -276,6 +313,40 @@ class SchemaDataGenerator:
                     self.seed += 1
 
         return data
+
+
+def _def_key(ref: str) -> str:
+    return re.sub(r"^#/\$defs/", "", ref)
+
+
+def _refs_in(schema: Any) -> set[str]:
+    """The `$defs` keys referenced anywhere inside `schema` (not following the references)."""
+    match schema:
+        case dict():
+            refs = {_def_key(ref)} if isinstance(ref := schema.get("$ref"), str) else set()
+            for value in schema.values():
+                refs |= _refs_in(value)
+            return refs
+        case list():
+            return set().union(*(_refs_in(item) for item in schema))
+        case _:
+            return set()
+
+
+def _reachable_defs(defs: dict[str, Any]) -> dict[str, set[str]]:
+    """For each `$defs` key, every key reachable from it by following references."""
+    direct = {key: _refs_in(schema) for key, schema in defs.items()}
+    reachable: dict[str, set[str]] = {}
+    for key in defs:
+        seen: set[str] = set()
+        todo = list(direct[key])
+        while todo:
+            ref = todo.pop()
+            if ref not in seen:
+                seen.add(ref)
+                todo.extend(direct.get(ref, ()))
+        reachable[key] = seen
+    return reachable
 
 
 def _str_gen(schema: dict[str, Any], seed: int = 0) -> str:  # noqa: PLR0911
