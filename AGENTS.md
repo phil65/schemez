@@ -10,7 +10,11 @@ so treat everything exported from `src/schemez/__init__.py` as public API and av
 
 ## Architecture
 
-All code lives in `src/schemez/` (uv_build, `src` layout). `__init__.py` re-exports the public API.
+All code lives in `src/schemez/` (uv_build, `src` layout). `__init__.py` re-exports the public API
+lazily: a module `__getattr__` from `_lazy.py` (works on 3.14) loads each export on first access, the
+same imports sit in an `if TYPE_CHECKING:` block for type checkers. A new export goes into both and
+into `__all__`; `tests/test_lazy_imports.py` checks they agree and that every name of
+`tests/public_api_snapshot.json` still resolves.
 
 - `schema.py`: `Schema` (base `BaseModel`, `extra="forbid"`, attribute docstrings, subclass-fields-first
   serialization) with `from_yaml`, `model_dump_yaml`, `model_dump_markdown`, `for_function`,
@@ -73,13 +77,14 @@ uv run pytest                        # tests (asyncio_mode = "auto")
 uv run ruff check . && uv run ruff format --check .
 uv run ty check                      # type check (src/ only, see [tool.ty.src])
 uv run deptry src                    # dependency declaration check
-uv run mkdocs-mknodes build          # docs (CI: .github/workflows/documentation.yml)
+uv run mknodes build                 # docs (CI: .github/workflows/documentation.yml), writes mknodes.lock
 uv build
 uv run duty lint | lint_check | test | build | serve | update   # duties.py shortcuts
 ```
 
-CI (`.github/workflows/build.yml`) runs ruff check, ruff format --check, `ty check` and pytest with
-coverage on Python 3.13/3.14 x Linux/macOS/Windows (3.14 is `continue-on-error`).
+CI (`.github/workflows/build.yml`): one lint job (ruff check, ruff format --check, `ty check`), then
+pytest in parallel (`-n auto`, `FORCE_COLOR=1`) on Python 3.14/3.15 x Linux/macOS/Windows (pushes run
+a core subset), plus 3.16 and free-threaded 3.14t, both allowed to fail; coverage in one job.
 
 ## Conventions
 
@@ -92,7 +97,8 @@ coverage on Python 3.13/3.14 x Linux/macOS/Windows (3.14 is `continue-on-error`)
   creation defeats the checker; no blanket ignores. mypy is no longer used.
 - Google-style docstrings. Tests are plain pytest functions, async tests need no marker.
 - Optional dependencies are imported lazily inside functions (`yamling`, `agentpool`, `fastapi`,
-  `uvicorn`, `aiosqlite`, `datamodel_code_generator`, `jinja2`, `pydantic_ai`).
+  `uvicorn`, `aiosqlite`, `datamodel_code_generator`, `minijinja`, `pydantic_ai`). `schemez.openapi`
+  imports `httpx2`, `anyenv` and `yamling` at module level (`ai` extra).
 
 ## Specs
 
@@ -109,9 +115,13 @@ coverage on Python 3.13/3.14 x Linux/macOS/Windows (3.14 is `continue-on-error`)
   Add dependencies below the `# Only add below (Copier)` markers.
 - Extras: `ai` (agentpool, anyenv, httpx2, pydantic-ai; needed for `Schema.from_llm`, `create_schema(mode="openai")`,
   `schemez.openapi`), `codegen` (datamodel-code-generator; `json_schema_to_pydantic_class`, `*_to_code`),
-  `yaml` (yamling; `Schema.from_yaml`/`model_dump_yaml`), `markdown` (jinja2), `storage` (aiosqlite),
+  `yaml` (yamling; `Schema.from_yaml`/`model_dump_yaml`), `markdown` (minijinja), `storage` (aiosqlite),
   `tool_execution` (fastapi, uvicorn). `ai` pulls in agentpool, which itself depends on schemez.
-- Pre-commit hooks run ruff, tombi, ty and the full pytest suite on every commit.
+- Pre-commit hooks run ruff, tombi and ty on every commit; the full pytest suite runs in the pre-push
+  hook (`prek install` sets up all hook types).
 - `uv.lock` is not tracked.
-- Docs are the mkdocs-mknodes default site: `README.md` is the index page, API pages are generated from
-  docstrings; `docs/` is intentionally empty.
+- Docs are the mknodes default site: `README.md` is the index page, API pages are generated from
+  docstrings; `docs/` is intentionally empty. `mknodes build` writes `mknodes.lock` (pinned external
+  inputs): commit it.
+- Code generation via datamodel-code-generator uses its built-in formatter (`Formatter.BUILTIN`), not
+  black/isort.

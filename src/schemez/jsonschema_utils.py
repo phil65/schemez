@@ -7,7 +7,8 @@ reaches, so recursive schemas (a tree whose nodes contain trees) are fine.
 
 Example:
     >>> resolver = create_resolver(schema)
-    >>> part, resolver = normalize_schema(schema["properties"]["child"], resolver)
+    >>> child = schema["properties"].get("child")
+    >>> part, resolver = normalize_schema(child, resolver)
 """
 
 from collections.abc import Mapping

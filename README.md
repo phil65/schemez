@@ -43,7 +43,7 @@ Optional extras enable individual features:
 | `codegen` | `Schema.from_json_schema()`, `FunctionSchema.to_parameter_model_code()`, `jsonschema_to_code()`, `openapi_to_code()` |
 | `tool_execution` | FastAPI routes and the HTTP tool server |
 | `storage` | `ModelStore` (async SQLite storage) |
-| `markdown` | Jinja templates for markdown docs |
+| `markdown` | Jinja templates (minijinja) for markdown docs |
 | `ai` | `Schema.from_llm()`, `create_schema(..., mode="openai")`, `schemez.openapi` |
 
 ```bash
@@ -154,7 +154,7 @@ that don't care about key order, use a plain `BaseModel`.
 ### JSON Schema and OpenAPI to code
 
 `jsonschema_to_code()` and `openapi_to_code()` generate Pydantic model source code (via
-datamodel-code-generator). `SchemaDef` (`InlineSchemaDef`, `ImportedSchemaDef`) lets you declare
+datamodel-code-generator); `openapi_to_code()` takes a URL, a file path or the spec text. `SchemaDef` (`InlineSchemaDef`, `ImportedSchemaDef`) lets you declare
 models in YAML/JSON config and build them with `get_schema()`.
 
 ### Tool code generation
