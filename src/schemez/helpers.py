@@ -30,7 +30,7 @@ def json_schema_to_pydantic_code(
     Args:
         schema: JSON schema as string or dict
         class_name: Name for the generated class
-        target_python_version: Python version target (3.12, 3.13, 3.14)
+        target_python_version: Python version target (3.12, 3.13, 3.14; default 3.14)
         base_class: Base class for generated model
 
     Returns:
@@ -47,9 +47,9 @@ def json_schema_to_pydantic_code(
     match target_python_version:
         case "3.12":
             py = PythonVersion.PY_312
-        case "3.13" | None:
+        case "3.13":
             py = PythonVersion.PY_313
-        case "3.14":
+        case "3.14" | None:
             py = PythonVersion.PY_314
         case _ as unreachable:
             assert_never(unreachable)

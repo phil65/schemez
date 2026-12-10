@@ -167,7 +167,7 @@ class FunctionSchema(pydantic.BaseModel):
         return json_schema_to_pydantic_code(
             self.returns,
             class_name=name,
-            target_python_version="3.13",
+            target_python_version="3.14",
         )
 
     def to_parameter_model_code(self, class_name: str | None = None) -> str:
@@ -183,7 +183,7 @@ class FunctionSchema(pydantic.BaseModel):
         return json_schema_to_pydantic_code(
             dict(self.parameters),
             class_name=name,
-            target_python_version="3.13",
+            target_python_version="3.14",
         )
 
     def get_annotations(self, return_type: Any = str) -> dict[str, type[Any]]:
