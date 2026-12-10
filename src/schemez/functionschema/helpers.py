@@ -32,6 +32,7 @@ from schemez.introspection import get_resolved_hints
 
 if typing.TYPE_CHECKING:
     from pydantic import BaseModel
+    from pydantic.fields import FieldInfo
 
     from schemez.functionschema.typedefs import Property
 
@@ -168,6 +169,32 @@ def _resolve_class_fields(typ: Any, ctx: _Context, is_parameter: bool) -> dict[s
     return schema
 
 
+def _input_name(model: Any, field_name: str, field_info: FieldInfo) -> str:
+    """Name under which a pydantic model accepts a field on input.
+
+    Mirrors `model_json_schema(by_alias=True)` (validation mode): the validation alias
+    (first plain choice of an `AliasChoices`), unless the model disables validation by alias.
+    """
+    from pydantic import AliasChoices, AliasPath
+
+    if model.model_config.get("validate_by_alias", True) is False:
+        return field_name
+    alias = field_info.validation_alias
+    if alias is None:
+        alias = field_info.alias
+    if isinstance(alias, str):
+        return alias
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    for choice in choices:
+        if isinstance(choice, str):
+            return choice
+        if isinstance(choice, AliasPath) and len(choice.path) == 1:
+            first = choice.path[0]
+            if isinstance(first, str):
+                return first
+    return field_name
+
+
 def _object_schema(typ: Any, ctx: _Context, is_parameter: bool) -> dict[str, Any]:
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -210,9 +237,10 @@ def _object_schema(typ: Any, ctx: _Context, is_parameter: bool) -> dict[str, Any
                 is_parameter=is_parameter,
                 optional=field_default is None,
             )
-            properties[field_name] = _with_meta(prop, field_info.description, field_default)
+            name = _input_name(typ, field_name, field_info)
+            properties[name] = _with_meta(prop, field_info.description, field_default)
             if field_info.is_required():
-                required.append(field_name)
+                required.append(name)
     schema: dict[str, Any] = {"type": "object", "properties": properties}
     if required:
         schema["required"] = required

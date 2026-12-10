@@ -4,7 +4,8 @@ import dataclasses
 import enum
 from typing import Any, Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, Field
+import pydantic
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from schemez import create_schema
 
@@ -166,3 +167,41 @@ def test_model_dump_openai_preserves_defs() -> None:
     assert params["properties"]["tree"] == {"$ref": "#/$defs/Tree"}
     assert "$defs" in params
     assert "Tree" in params["$defs"]
+
+
+class AliasedCall(BaseModel):
+    tool_name: str = Field(alias="toolName", description="Tool to call")
+    retries: int = Field(default=1, validation_alias="maxRetries", serialization_alias="out")
+    mode: str = Field(default="a", validation_alias=AliasChoices("callMode", "mode_alt"))
+    plain: bool = False
+
+
+class ByNameOnly(BaseModel):
+    model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+
+    tool_name: str = Field(alias="toolName")
+
+
+def test_pydantic_fields_use_input_aliases() -> None:
+    def call_tool(call: AliasedCall) -> str:
+        return call.tool_name
+
+    schema = create_schema(call_tool).parameters["properties"]["call"]
+    expected = AliasedCall.model_json_schema(by_alias=True)
+    assert list(schema["properties"]) == list(expected["properties"])
+    assert list(schema["properties"]) == ["toolName", "maxRetries", "callMode", "plain"]
+    assert schema["properties"]["toolName"]["description"] == "Tool to call"
+    assert schema["required"] == ["toolName"]
+    # What an LLM sends according to the schema validates against the function.
+    payload = {"call": {"toolName": "search", "maxRetries": 3, "callMode": "b"}}
+    assert pydantic.validate_call(call_tool)(**payload) == "search"
+
+
+def test_pydantic_fields_without_alias_validation_keep_names() -> None:
+    def call_tool(call: ByNameOnly) -> str:
+        return call.tool_name
+
+    schema = create_schema(call_tool).parameters["properties"]["call"]
+    assert list(schema["properties"]) == ["tool_name"]
+    assert schema["required"] == ["tool_name"]
+    assert pydantic.validate_call(call_tool)(call={"tool_name": "x"}) == "x"
