@@ -1,10 +1,13 @@
 """Helpers for BaseModels."""
 
 import collections.abc
+import contextlib
 import importlib
+from pathlib import Path
 import types
 import typing
 from typing import TYPE_CHECKING, Any, Literal, assert_never, get_args, get_origin
+from urllib.parse import ParseResult, urlparse
 
 from pydantic import BaseModel
 
@@ -267,8 +270,25 @@ def model_to_python_code(
     )
 
 
+def _openapi_source(input_path: str) -> str | Path | ParseResult:
+    """What datamodel-codegen's parser takes: a URL, a file path or the spec text."""
+    if input_path.startswith(("http://", "https://")):
+        return urlparse(input_path)
+    if "\n" not in input_path:
+        path = Path(input_path)
+        with contextlib.suppress(OSError, ValueError):
+            if path.is_file():
+                return path
+    return input_path
+
+
 def openapi_to_code(input_path: str, class_name: str | None = None) -> str:
-    """Generate Pydantic model code from an OpenAPI specification URL."""
+    """Generate Pydantic model code from an OpenAPI specification.
+
+    Args:
+        input_path: URL or file path of the spec, or the spec text itself
+        class_name: Optional class name for the generated code
+    """
     from datamodel_code_generator import LiteralType, PythonVersion
     from datamodel_code_generator.enums import DataModelType
     from datamodel_code_generator.format import Formatter
@@ -280,7 +300,7 @@ def openapi_to_code(input_path: str, class_name: str | None = None) -> str:
         target_python_version=PythonVersion.PY_312,
     )
     parser = OpenAPIParser(
-        source=input_path,
+        source=_openapi_source(input_path),
         data_model_type=data_model_types.data_model,
         data_model_root_type=data_model_types.root_model,
         data_model_field_type=data_model_types.field_model,
