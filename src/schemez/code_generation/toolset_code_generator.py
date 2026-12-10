@@ -50,6 +50,8 @@ STUB_IMPORTS = '''"""Generated tool stubs for LLM consumption."""
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel
 
 '''
@@ -435,7 +437,17 @@ async def {generator.name}(input: {input_class_name}) -> Any:
     """
     ...
 '''
-                model_stubs_parts.append(model_stub)
+            else:  # no parameters: no input model, but the tool still exists
+                model_stub = f'''
+async def {generator.name}() -> Any:
+    """{generator.schema.description or f"Call {generator.name} tool"}
+
+    Returns:
+        Function result
+    """
+    ...
+'''
+            model_stubs_parts.append(model_stub)
 
             # Generate explicit signature stub
             explicit_stub = f'''
