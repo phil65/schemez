@@ -103,6 +103,11 @@ def json_schema_to_pydantic_class(
         else:
             raise
 
+    # The generated code has postponed annotations (`from __future__ import annotations`)
+    # naming its own imports (`conint`, `Literal`, nested models). Pydantic resolves them
+    # in the defining module, which exec'd code doesn't have: resolve them in `namespace`.
+    _rebuild_models(namespace)
+
     # Find the generated model class by name
     model = namespace.get(class_name)
     if model and isinstance(model, type) and issubclass(model, BaseModel):
@@ -121,6 +126,23 @@ def json_schema_to_pydantic_class(
 
     model.__module__ = __name__
     return model
+
+
+def _rebuild_models(namespace: dict[str, Any]) -> None:
+    """Complete the models defined in `namespace`, resolving annotations there."""
+    models = [
+        v
+        for v in namespace.values()
+        if isinstance(v, type)
+        and issubclass(v, BaseModel)
+        and not v.__module__.startswith("pydantic")  # BaseModel, RootModel imports
+        and not v.__pydantic_complete__
+    ]
+    for model in models:  # dependencies first is not known: retry the incomplete ones
+        model.model_rebuild(_types_namespace=namespace, raise_errors=False)
+    for model in models:
+        if not model.__pydantic_complete__:
+            model.model_rebuild(_types_namespace=namespace)
 
 
 if __name__ == "__main__":

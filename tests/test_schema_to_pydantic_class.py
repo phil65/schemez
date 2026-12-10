@@ -1,0 +1,78 @@
+"""JSON Schema -> pydantic class via datamodel-codegen (``schema_to_type.main_impl``)."""
+
+from typing import Any
+
+from pydantic import BaseModel, ValidationError
+import pytest
+
+
+pytest.importorskip("datamodel_code_generator")
+
+from schemez import Schema
+from schemez.schema_to_type import json_schema_to_pydantic_class
+
+
+SCHEMA: dict[str, Any] = {
+    "title": "Person",
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "The name."},
+        "age": {"type": "integer", "minimum": 0},
+        "kind": {"enum": ["a", "b"]},
+    },
+    "required": ["name"],
+}
+
+
+def test_creates_a_validating_model() -> None:
+    model = json_schema_to_pydantic_class(SCHEMA, class_name="Person")
+    assert model.__name__ == "Person"
+    person = model.model_validate({"name": "x", "age": 3, "kind": "a"})
+    assert person.model_dump() == {"name": "x", "age": 3, "kind": "a"}
+    with pytest.raises(ValidationError):
+        model.model_validate({"age": -1})
+
+
+def test_custom_base_class_with_attribute_docstrings() -> None:
+    """A `Schema` base (attribute docstrings on) works for exec'd classes too."""
+    model = json_schema_to_pydantic_class(SCHEMA, class_name="Person", base_class=Schema)
+    assert issubclass(model, Schema)
+    with pytest.raises(ValidationError):  # extra="forbid" from Schema
+        model.model_validate({"name": "x", "unknown": 1})
+
+
+def test_json_string_input() -> None:
+    import json
+
+    model = json_schema_to_pydantic_class(json.dumps(SCHEMA), class_name="Person")
+    assert issubclass(model, BaseModel)
+    assert model(name="y").name == "y"  # ty: ignore[unresolved-attribute]
+
+
+def test_nested_and_recursive_defs() -> None:
+    pet = {
+        "type": "object",
+        "properties": {
+            "kind": {"enum": ["cat", "dog"]},
+            "friends": {"type": "array", "items": {"$ref": "#/$defs/Pet"}},
+        },
+    }
+    schema = {
+        "title": "Owner",
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "pet": {"$ref": "#/$defs/Pet"}},
+        "required": ["name"],
+        "$defs": {"Pet": pet},
+    }
+    model = json_schema_to_pydantic_class(schema, class_name="Owner")
+    data = {"name": "x", "pet": {"kind": "cat", "friends": [{"kind": "dog"}]}}
+    assert model.model_validate(data).model_dump(exclude_none=True) == data
+
+
+def test_schema_from_json_schema_with_constraints() -> None:
+    """The public entry point (`Schema.from_json_schema`) with constrained fields."""
+    model = Schema.from_json_schema(SCHEMA)
+    assert model.model_validate({"name": "x", "age": 1}).model_dump(exclude_none=True) == {
+        "name": "x",
+        "age": 1,
+    }
