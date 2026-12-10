@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Literal, Union
+from urllib.parse import quote
 from uuid import UUID
 
 from schemez.log import get_logger
@@ -218,7 +219,9 @@ class OpenAPICallableFactory:
                 if name in kwargs:
                     match param["in"]:
                         case "path":
-                            path = path.replace(f"{{{name}}}", str(kwargs[name]))
+                            # Encoded: a value must not add path segments or a query
+                            value = quote(str(kwargs[name]), safe="")
+                            path = path.replace(f"{{{name}}}", value)
                         case "query":
                             request_params[name] = kwargs[name]
                         case "body":
