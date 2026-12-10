@@ -43,14 +43,14 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "docstring-parser>=0.17.0",
-  "griffelib",
-  "pydantic",
+  "docstring-parser>=0.18.0",
+  "griffelib>=2.4.1",
+  "pydantic>=2.14.4",
   # Only add below (Copier)
   "pydantic-core",
-  "referencing>=0.36",
-  "typing-extensions>=4.12.0",
-  "universal-pathlib>=0.2.6",
+  "referencing>=0.37.0",
+  "typing-extensions>=4.16.0",
+  "universal-pathlib>=0.3.11",
 ]
 
 [project.urls]
@@ -67,12 +67,12 @@ Source = "https://github.com/phil65/schemez"
 schemez = "schemez.markdown:setup_jinjarope_filters"
 
 [project.optional-dependencies]
-ai = ["agentpool", "anyenv>=0.4.14", "httpx2>=2.16", "pydantic-ai-slim>=1.0.0"]
-codegen = ["datamodel-code-generator[ruff]"]
-markdown = ["minijinja>=2.0"]
-storage = ["aiosqlite>=0.20.0"]
-tool_execution = ["fastapi>=0.118.2", "uvicorn>=0.30.0"]
-yaml = ["yamling"]
+ai = ["agentpool>=2.28.0", "anyenv>=4.0.0", "httpx2>=2.18.1", "pydantic-ai-slim>=2.80.0"]
+codegen = ["datamodel-code-generator[ruff]>=0.111.0"]
+markdown = ["minijinja>=3.1.0"]
+storage = ["aiosqlite>=0.22.1"]
+tool_execution = ["fastapi>=0.167.0", "uvicorn>=0.56.0"]
+yaml = ["yamling>=2.1.9"]
 
 [dependency-groups]
 dev = [
@@ -80,7 +80,7 @@ dev = [
   "devtools",
   "pyreadline3",
   "pytest",
-  "pytest-asyncio>=1.2.0",
+  "pytest-asyncio>=1.5.0",
   "pytest-cov",
   "pytest-xdist",  # CI runs the tests in parallel (-n auto)
   # Only add below (Copier)
@@ -88,7 +88,7 @@ dev = [
 benchmark = ["pyinstrument"]
 docs = [
   "mkdocstrings[python]",
-  "mknodes>=4.0.0",
+  "mknodes>=6.1.0",
   # Only add below (Copier)
 ]
 lint = [
