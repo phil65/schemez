@@ -35,6 +35,7 @@ def json_schema_to_pydantic_code(
     """
     from datamodel_code_generator import LiteralType, PythonVersion
     from datamodel_code_generator.enums import DataModelType
+    from datamodel_code_generator.format import Formatter
     from datamodel_code_generator.model import get_data_model_types
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
     from pydantic_core import to_json
@@ -70,6 +71,9 @@ def json_schema_to_pydantic_code(
         use_schema_description=True,
         use_standard_collections=True,  # Use list/dict instead of List/Dict
         enum_field_as_literal=LiteralType.All,
+        # The built-in formatter (datamodel-codegen's future default): same output as
+        # black + isort, faster, and no deprecation warning.
+        formatters=[Formatter.BUILTIN],
     )
 
     result = parser.parse()
@@ -267,6 +271,7 @@ def openapi_to_code(input_path: str, class_name: str | None = None) -> str:
     """Generate Pydantic model code from an OpenAPI specification URL."""
     from datamodel_code_generator import LiteralType, PythonVersion
     from datamodel_code_generator.enums import DataModelType
+    from datamodel_code_generator.format import Formatter
     from datamodel_code_generator.model import get_data_model_types
     from datamodel_code_generator.parser.openapi import OpenAPIParser
 
@@ -285,6 +290,9 @@ def openapi_to_code(input_path: str, class_name: str | None = None) -> str:
         use_union_operator=True,
         use_schema_description=True,
         enum_field_as_literal=LiteralType.All,
+        # The built-in formatter (datamodel-codegen's future default): same output as
+        # black + isort, faster, and no deprecation warning.
+        formatters=[Formatter.BUILTIN],
     )
     return str(parser.parse())
 
@@ -297,6 +305,7 @@ def jsonschema_to_code(
     """Generate Pydantic model code from a JSON schema."""
     from datamodel_code_generator import LiteralType, PythonVersion
     from datamodel_code_generator.enums import DataModelType
+    from datamodel_code_generator.format import Formatter
     from datamodel_code_generator.model import get_data_model_types
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
 
@@ -315,6 +324,9 @@ def jsonschema_to_code(
         use_union_operator=True,
         use_schema_description=True,
         enum_field_as_literal=LiteralType.All,
+        # The built-in formatter (datamodel-codegen's future default): same output as
+        # black + isort, faster, and no deprecation warning.
+        formatters=[Formatter.BUILTIN],
     )
     return str(parser.parse())
 
