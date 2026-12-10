@@ -55,7 +55,7 @@ def json_schema_to_pydantic_class(
     code = json_schema_to_pydantic_code(
         json_schema,
         class_name=class_name,
-        target_python_version="3.13",
+        target_python_version="3.14",
         base_class=base_class_str,
     )
 

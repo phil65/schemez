@@ -297,7 +297,7 @@ def openapi_to_code(input_path: str, class_name: str | None = None) -> str:
 
     data_model_types = get_data_model_types(
         DataModelType.PydanticV2BaseModel,
-        target_python_version=PythonVersion.PY_312,
+        target_python_version=PythonVersion.PY_314,
     )
     parser = OpenAPIParser(
         source=_openapi_source(input_path),
@@ -331,7 +331,7 @@ def jsonschema_to_code(
 
     data_model_types = get_data_model_types(
         DataModelType.PydanticV2BaseModel,
-        target_python_version=PythonVersion.PY_312,
+        target_python_version=PythonVersion.PY_314,
     )
     parser = JsonSchemaParser(
         source=schema_json,

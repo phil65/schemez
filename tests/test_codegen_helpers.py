@@ -9,6 +9,7 @@ import pytest
 
 from schemez import jsonschema_to_code, openapi_to_code
 from schemez.helpers import json_schema_to_pydantic_code
+from schemez.schema_to_type import json_schema_to_pydantic_class
 
 
 if TYPE_CHECKING:
@@ -80,3 +81,27 @@ def test_openapi_to_code_passes_urls_as_urls(monkeypatch: pytest.MonkeyPatch) ->
     assert openapi_to_code("https://example.com/openapi.yaml") == "code"
     assert isinstance(seen[0], ParseResult)
     assert seen[0].geturl() == "https://example.com/openapi.yaml"
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [
+        lambda: jsonschema_to_code(json.dumps(SCHEMA), class_name="Person"),
+        lambda: openapi_to_code(SPEC),
+        lambda: json_schema_to_pydantic_class(SCHEMA, class_name="Person"),
+    ],
+)
+def test_codegen_targets_python_314(generate: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Generated code targets the oldest Python schemez supports (3.14)."""
+    from datamodel_code_generator import PythonVersion, model
+
+    targets: list[object] = []
+    original = model.get_data_model_types
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        targets.append(kwargs.get("target_python_version"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model, "get_data_model_types", record)
+    generate()
+    assert targets == [PythonVersion.PY_314]
