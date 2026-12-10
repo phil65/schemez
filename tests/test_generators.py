@@ -59,3 +59,37 @@ def test_schema_without_finite_instance_is_a_clear_error() -> None:
     }
     with pytest.raises(ValueError, match="no finite instance"):
         SchemaDataGenerator(schema).generate_maximal()
+
+
+class _Tree(BaseModel):
+    name: str
+    kids: list[_Tree]
+    named: dict[str, _Tree]
+
+
+def test_required_recursive_containers_stay_empty() -> None:
+    """`kids: list[Tree]` has a finite instance (an empty list): no "no finite instance"."""
+    schema = _Tree.model_json_schema()
+    for seed in range(3):
+        generator = SchemaDataGenerator(schema, seed=seed)
+        for data in (
+            generator.generate(),
+            generator.generate_minimal(),
+            generator.generate_maximal(),
+        ):
+            assert data["kids"] == []
+            assert data["named"] == {}
+            _Tree.model_validate(data)
+
+
+def test_recursive_items_required_by_min_items_are_an_error() -> None:
+    node = {
+        "type": "object",
+        "properties": {"kids": {"type": "array", "items": {"$ref": "#/$defs/N"}, "minItems": 1}},
+        "required": ["kids"],
+    }
+    schema = {"$ref": "#/$defs/N", "$defs": {"N": node}}
+    with pytest.raises(ValueError, match="no finite instance"):
+        SchemaDataGenerator(schema).generate()
+    with pytest.raises(ValueError, match="no finite instance"):
+        SchemaDataGenerator(schema).generate_maximal()

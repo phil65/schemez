@@ -200,7 +200,7 @@ class SchemaDataGenerator:
                 add_prop_key += "_"
             if addition_props is True:
                 data[add_prop_key] = _char(seed=self.seed)
-            else:
+            elif self._terminates(addition_props):  # optional entry: skip it if recursive
                 data[add_prop_key] = self._gen_any(addition_props)
 
         return data
@@ -222,7 +222,7 @@ class SchemaDataGenerator:
                 add_prop_key += "_"
             if addition_props is True:
                 data[add_prop_key] = _char(seed=self.seed)
-            else:
+            elif self._terminates(addition_props):  # optional entry: skip it if recursive
                 data[add_prop_key] = self._gen_any_maximal(addition_props)
 
         return data
@@ -273,8 +273,9 @@ class SchemaDataGenerator:
                 data.append(self._gen_any(items_schema))
                 if unique_items:
                     self.seed += 1
-        elif items_schema:
+        elif items_schema and self._terminates(items_schema):
             # if there is an `items` schema, add an item unless it would break `maxItems`
+            # (or recurse forever: `kids: list[Tree]` is fine empty)
             max_items = schema.get("maxItems")
             if max_items is None or max_items > len(data):
                 data.append(self._gen_any(items_schema))
@@ -297,20 +298,15 @@ class SchemaDataGenerator:
         items_schema = schema.get("items", {})
         max_items = schema.get("maxItems")
 
-        if max_items is not None:
-            # Fill to max capacity, capped at reasonable limit
-            effective_max = min(max_items, 20)
-            while len(data) < effective_max:
-                data.append(self._gen_any_maximal(items_schema))
-                if unique_items:
-                    self.seed += 1
-        else:
-            min_items = schema.get("minItems", 1)
-            # For maximal without max constraint, use reasonable default
-            while len(data) < max(min_items, 5):
-                data.append(self._gen_any_maximal(items_schema))
-                if unique_items:
-                    self.seed += 1
+        # Fill to max capacity (capped at a reasonable limit), else a reasonable default
+        target = min(max_items, 20) if max_items is not None else max(schema.get("minItems", 1), 5)
+        # Items beyond `minItems` are optional: none if they would recurse forever
+        if not self._terminates(items_schema):
+            target = max(schema.get("minItems", 0), len(data))
+        while len(data) < target:
+            data.append(self._gen_any_maximal(items_schema))
+            if unique_items:
+                self.seed += 1
 
         return data
 
