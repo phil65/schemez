@@ -1,10 +1,12 @@
 """Factory for creating typed callables from OpenAPI operations."""
 
 from datetime import date, datetime
+import inspect
 from typing import TYPE_CHECKING, Any, Literal, Union
 from urllib.parse import quote
 from uuid import UUID
 
+from schemez.introspection import get_signature
 from schemez.log import get_logger
 
 
@@ -28,6 +30,20 @@ FORMAT_MAP: dict[str, type] = {
     "password": str,
 }
 
+_EXTRA_REQUEST_ARGS = ("headers", "cookies")
+
+
+def _accepted_request_args(handler: Callable[..., Any]) -> set[str]:
+    """Which of the optional `headers` / `cookies` arguments a request handler takes."""
+    try:
+        params = get_signature(handler).parameters.values()
+    except TypeError, ValueError:  # no signature to inspect: assume the full interface
+        return set(_EXTRA_REQUEST_ARGS)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return set(_EXTRA_REQUEST_ARGS)
+    names = {p.name for p in params if p.kind is not inspect.Parameter.POSITIONAL_ONLY}
+    return names.intersection(_EXTRA_REQUEST_ARGS)
+
 
 class OpenAPICallableFactory:
     """Generates typed callables from OpenAPI operations."""
@@ -41,11 +57,16 @@ class OpenAPICallableFactory:
 
         Args:
             schemas: Resolved component schemas from spec
-            request_handler: Async callable performing HTTP requests.
-                             Signature: (method, path, params, body) -> response_json
+            request_handler: Async callable performing HTTP requests, called with keyword
+                arguments `method`, `path`, `params` (query) and `body` (JSON body or None),
+                returning the response JSON. If it also takes `headers` / `cookies` (or
+                `**kwargs`), `in: header` / `in: cookie` parameters are passed as dicts
+                there (only when the call has any); handlers without them still work, those
+                parameters are then dropped with a warning.
         """
         self._schemas = schemas
         self._request_handler = request_handler
+        self._handler_extras = _accepted_request_args(request_handler)
 
     def resolve_schema_ref(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Resolve $ref to actual schema."""
@@ -199,9 +220,12 @@ class OpenAPICallableFactory:
         path_template = config["path"]
         method = config["method"]
         request_handler = self._request_handler
+        handler_extras = self._handler_extras
 
         async def operation_method(**kwargs: Any) -> dict[str, Any]:
             """Dynamic method for API operation."""
+            # `None` means "not given": never send it (no `?limit=None`)
+            kwargs = {k: v for k, v in kwargs.items() if v is not None}
             missing = required_params - set(kwargs)
             if missing:
                 msg = f"Missing required parameters: {', '.join(sorted(missing))}"
@@ -210,6 +234,7 @@ class OpenAPICallableFactory:
             path = path_template
             request_params: dict[str, Any] = {}
             request_body: dict[str, Any] = {}
+            extras: dict[str, dict[str, Any]] = {"headers": {}, "cookies": {}}
 
             for param in parameters:
                 name = param["name"]
@@ -226,12 +251,30 @@ class OpenAPICallableFactory:
                             request_params[name] = kwargs[name]
                         case "body":
                             request_body[name] = kwargs[name]
+                        case "header":
+                            extras["headers"][name] = kwargs[name]
+                        case "cookie":
+                            extras["cookies"][name] = kwargs[name]
 
+            extra_args: dict[str, Any] = {}
+            for arg, values in extras.items():
+                if not values:
+                    continue
+                if arg in handler_extras:
+                    extra_args[arg] = values
+                else:
+                    logger.warning(
+                        "Request handler takes no %r argument, dropping %s for %s",
+                        arg,
+                        sorted(values),
+                        operation_id,
+                    )
             return await request_handler(
                 method=method,
                 path=path,
                 params=request_params,
                 body=request_body if request_body else None,
+                **extra_args,
             )
 
         operation_method.__name__ = operation_id

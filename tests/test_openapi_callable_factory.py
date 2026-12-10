@@ -5,6 +5,7 @@ from typing import Any, get_args
 import pytest
 
 from schemez.openapi.callable_factory import OpenAPICallableFactory
+from schemez.openapi.loader import parse_operations
 
 
 async def _handler(*args: Any) -> dict[str, Any]:
@@ -69,3 +70,112 @@ async def test_path_parameters_are_url_encoded() -> None:
     func = OpenAPICallableFactory({}, handler).create_callable("get_file", config)
     await func(name="../admin?x=1#y")
     assert paths == ["/files/..%2Fadmin%3Fx%3D1%23y"]
+
+
+_LIST_CONFIG = {
+    "method": "get",
+    "path": "/pets",
+    "parameters": [
+        {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+        {"name": "tag", "in": "query", "schema": {"type": "string"}},
+        {"name": "X-Trace", "in": "header", "schema": {"type": "string"}},
+        {"name": "session", "in": "cookie", "schema": {"type": "string"}},
+    ],
+}
+
+
+async def test_none_arguments_are_not_sent() -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def handler(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {}
+
+    config = {
+        "method": "post",
+        "path": "/pets",
+        "parameters": [
+            {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+            {"name": "name", "in": "body", "schema": {"type": "string"}},
+            {"name": "X-Trace", "in": "header", "schema": {"type": "string"}},
+        ],
+    }
+    func = OpenAPICallableFactory({}, handler).create_callable("add_pet", config)
+    await func(limit=None, name=None, **{"X-Trace": None})
+    assert calls == [{"method": "post", "path": "/pets", "params": {}, "body": None}]
+
+
+async def test_required_parameter_passed_as_none_is_missing() -> None:
+    config = {
+        "method": "get",
+        "path": "/pets/{pet_id}",
+        "parameters": [{"name": "pet_id", "in": "path", "required": True, "schema": {}}],
+    }
+    func = OpenAPICallableFactory({}, _handler).create_callable("get_pet", config)
+    with pytest.raises(ValueError, match="Missing required parameters: pet_id"):
+        await func(pet_id=None)
+
+
+async def test_header_and_cookie_parameters_reach_the_handler() -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def handler(
+        method: str,
+        path: str,
+        params: dict[str, Any],
+        body: dict[str, Any] | None,
+        headers: dict[str, Any] | None = None,
+        cookies: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        calls.append({"params": params, "headers": headers, "cookies": cookies})
+        return {}
+
+    func = OpenAPICallableFactory({}, handler).create_callable("list_pets", _LIST_CONFIG)
+    await func(limit=5, **{"X-Trace": "abc", "session": "s1"})
+    await func(limit=5)
+    assert calls == [
+        {"params": {"limit": 5}, "headers": {"X-Trace": "abc"}, "cookies": {"session": "s1"}},
+        {"params": {"limit": 5}, "headers": None, "cookies": None},
+    ]
+
+
+async def test_path_level_header_parameters_are_sent() -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def handler(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {}
+
+    paths = {
+        "/pets": {
+            "parameters": [{"name": "X-Tenant", "in": "header", "required": True, "schema": {}}],
+            "get": {"operationId": "list_pets"},
+        }
+    }
+    config = parse_operations(paths)["list_pets"]
+    func = OpenAPICallableFactory({}, handler).create_callable("list_pets", config)
+    await func(**{"X-Tenant": "t1"})
+    assert calls == [
+        {
+            "method": "get",
+            "path": "/pets",
+            "params": {},
+            "body": None,
+            "headers": {"X-Tenant": "t1"},
+        }
+    ]
+
+
+async def test_old_style_handler_still_works() -> None:
+    """A handler without `headers` / `cookies` arguments keeps working (they are dropped)."""
+    calls: list[tuple[Any, ...]] = []
+
+    async def handler(
+        method: str, path: str, params: dict[str, Any], body: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        calls.append((method, path, params, body))
+        return {"ok": True}
+
+    func = OpenAPICallableFactory({}, handler).create_callable("list_pets", _LIST_CONFIG)
+    assert await func(limit=2, tag=None, **{"X-Trace": "abc", "session": "s1"}) == {"ok": True}
+    assert calls == [("get", "/pets", {"limit": 2}, None)]
