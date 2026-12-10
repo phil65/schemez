@@ -51,6 +51,8 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if not isinstance(path_item, dict):
             continue
 
+        # Path-level parameters apply to every operation of the path
+        path_params = _usable_params(path_item.get("parameters"))
         for method, operation in path_item.items():
             if method not in {"get", "post", "put", "delete", "patch"}:
                 continue
@@ -62,10 +64,11 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             if not op_id:
                 op_id = f"{method}_{path.replace('/', '_').strip('_')}"
 
-            # Collect all parameters
-            params = operation.get("parameters", [])
-            # Filter out any unresolved refs
-            params = [p for p in params if isinstance(p, dict) and "$ref" not in p]
+            # Collect all parameters; an operation's own (same name and `in`) win
+            own = _usable_params(operation.get("parameters"))
+            overridden = {(p.get("name"), p.get("in")) for p in own}
+            params = [p for p in path_params if (p.get("name"), p.get("in")) not in overridden]
+            params += own
 
             # Handle request body
             if (
@@ -95,3 +98,10 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             }
 
     return operations
+
+
+def _usable_params(params: Any) -> list[dict[str, Any]]:
+    """Parameter objects of a parameter list, without unresolved refs."""
+    if not isinstance(params, list):
+        return []
+    return [p for p in params if isinstance(p, dict) and "$ref" not in p]

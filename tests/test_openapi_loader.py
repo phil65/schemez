@@ -1,0 +1,88 @@
+"""OpenAPI spec loading and operation parsing (``schemez.openapi.loader``)."""
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+
+
+pytest.importorskip("httpx2")
+pytest.importorskip("yamling")
+
+from schemez.openapi import load_openapi_spec, parse_operations
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_path_level_parameters_apply_to_every_operation() -> None:
+    """Parameters declared on the path item belong to each of its operations."""
+    pet_id = {"name": "pet_id", "in": "path", "required": True, "schema": {"type": "integer"}}
+    paths = {
+        "/pets/{pet_id}": {
+            "parameters": [pet_id],
+            "get": {"operationId": "get_pet"},
+            "delete": {
+                "operationId": "delete_pet",
+                "parameters": [
+                    {
+                        "name": "pet_id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    },
+                    {"name": "force", "in": "query", "schema": {"type": "boolean"}},
+                ],
+            },
+        }
+    }
+    operations = parse_operations(paths)
+    assert operations["get_pet"]["parameters"] == [pet_id]
+    delete_params = operations["delete_pet"]["parameters"]
+    assert [(p["name"], p["schema"]["type"]) for p in delete_params] == [
+        ("pet_id", "string"),
+        ("force", "boolean"),
+    ]
+    assert "parameters" not in operations  # the path-level key is no operation
+
+
+def test_parse_operations_generates_ids_and_body_params() -> None:
+    paths = {
+        "/pets": {
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}},
+                                "required": ["name"],
+                            }
+                        }
+                    }
+                },
+            },
+            "head": {"operationId": "ignored"},
+        }
+    }
+    operations = parse_operations(paths)
+    assert list(operations) == ["post_pets"]
+    (param,) = operations["post_pets"]["parameters"]
+    assert param["in"] == "body"
+    assert param["required"] is True
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_load_openapi_spec_from_file_resolves_refs(tmp_path: Path, suffix: str) -> None:
+    (tmp_path / "schemas.yaml").write_text("Pet:\n  type: object\n  title: Pet\n")
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "t", "version": "1"},
+        "paths": {},
+        "components": {"schemas": {"Pet": {"$ref": "./schemas.yaml#/Pet"}}},
+    }
+    path = tmp_path / f"api{suffix}"
+    path.write_text(json.dumps(spec))
+    loaded = load_openapi_spec(path)
+    assert loaded["components"]["schemas"]["Pet"] == {"type": "object", "title": "Pet"}
