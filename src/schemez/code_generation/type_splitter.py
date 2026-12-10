@@ -48,6 +48,7 @@ class _AliasEntry:
     start_line: int  # 1-indexed inclusive
     end_line: int  # 1-indexed inclusive
     uses_type_alias_annotation: bool = False
+    uses_typing_module: bool = False  # annotated as ``typing.TypeAlias``
 
 
 def _is_constant_expr(node: ast.expr) -> bool:
@@ -180,6 +181,7 @@ def _collect_candidates(body: list[ast.stmt]) -> list[_AliasEntry]:
                     start_line=stmt.lineno,
                     end_line=stmt.end_lineno,
                     uses_type_alias_annotation=True,
+                    uses_typing_module=isinstance(annotation, ast.Attribute),
                 )
             case ast.Assign(targets=[ast.Name(id=name)], value=value) if (
                 _looks_like_plain_type_alias(value)
@@ -207,6 +209,7 @@ def _collect_candidates(body: list[ast.stmt]) -> list[_AliasEntry]:
                         start_line=entry.start_line,
                         end_line=nxt.end_lineno,
                         uses_type_alias_annotation=entry.uses_type_alias_annotation,
+                        uses_typing_module=entry.uses_typing_module,
                     )
                     idx += 1
             entries.append(entry)
@@ -296,8 +299,11 @@ def _render_types_module(
     used_typing: set[str] = set()
     used_abc: set[str] = set()
     uses_field = False
+    uses_typing_module = False
     for entry in selected:
-        if entry.uses_type_alias_annotation:
+        if entry.uses_typing_module:
+            uses_typing_module = True
+        elif entry.uses_type_alias_annotation:
             used_typing.add("TypeAlias")
         refs = _referenced_names(entry.value)
         used_typing |= refs & _TYPING_NAMES
@@ -312,6 +318,8 @@ def _render_types_module(
         chunks.append('"""Extracted scalar and literal type aliases."""\n')
 
     import_lines: list[str] = []
+    if uses_typing_module:
+        import_lines.append("import typing")
     if used_abc:
         import_lines.append(f"from collections.abc import {', '.join(sorted(used_abc))}")
     if used_typing:

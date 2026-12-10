@@ -1,7 +1,9 @@
 """Tests for AST-based scalar/Literal type alias splitting."""
 
+import annotationlib
 import sys
 import types
+import typing
 
 from pydantic import BaseModel
 
@@ -148,3 +150,22 @@ type AuthMode = Literal[
     assert result.types_source.startswith('# auto-generated\n"""Protocol literal types."""\n')
     assert '"api_key"' in result.types_source
     assert "__all__" in result.types_source
+
+
+def test_split_typing_dot_typealias_imports_typing() -> None:
+    """``X: typing.TypeAlias = ...`` needs ``import typing`` in the leaf module.
+
+    Without it the module's annotations raise NameError when read.
+    """
+    source = (
+        "import typing\n"
+        "from typing import Literal\n\n"
+        'Mode: typing.TypeAlias = Literal["a", "b"]\n\n\n'
+        "class M:\n"
+        "    pass\n"
+    )
+    result = split_scalar_type_aliases(source, types_module="pkg.types")
+    assert result.extracted_names == ("Mode",)
+    module = types.ModuleType("leaf")
+    exec(result.types_source, module.__dict__)
+    assert annotationlib.get_annotations(module) == {"Mode": typing.TypeAlias}
