@@ -285,7 +285,7 @@ class Schema(BaseModel):
 
         prompt = system_prompt.format(name=cls.__name__)
         agent = Agent(model=model, system_prompt=prompt, output_type=cls)
-        chat_message = await agent.run(user_prompt, prompts)
+        chat_message = await agent.run(user_prompt, *prompts)
         return chat_message.content
 
     @classmethod
