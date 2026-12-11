@@ -57,12 +57,18 @@ def _schema_to_python_type(details: dict[str, Any]) -> Any:
     """Python type of a property schema (`enum`, `anyOf`, `type`; `Any` otherwise)."""
     if "enum" in details:
         return Literal[tuple(details["enum"])]
-    if "anyOf" in details:
-        members = [_schema_to_python_type(sub) for sub in details["anyOf"]]
+    if "anyOf" in details or "oneOf" in details:
+        subschemas = details.get("anyOf", details.get("oneOf", []))
+        members = [_schema_to_python_type(sub) for sub in subschemas]
         return functools.reduce(operator.or_, members) if members else Any
-    if details.get("type") == "null":
+    type_ = details.get("type", "")
+    if isinstance(type_, list):  # {"type": ["string", "null"]}
+        return _schema_to_python_type({"anyOf": [{"type": t} for t in type_]})
+    if type_ == "null":
         return type(None)
-    return TYPE_MAP.get(details.get("type", ""), Any)
+    if type_ == "array" and isinstance(items := details.get("items"), dict):
+        return list[_schema_to_python_type(items)]
+    return TYPE_MAP.get(type_, Any)
 
 
 class FunctionSchema(pydantic.BaseModel):

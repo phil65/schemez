@@ -299,3 +299,50 @@ def test_array_schema_conversion() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def _mcp_tool(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    params = {"type": "object", "properties": properties, "required": required or []}
+    return {"name": "tool", "parameters": params}
+
+
+def test_from_dict_optional_members_keep_their_type() -> None:
+    """`X | None` as pydantic / fastmcp writes it keeps X (not a string)."""
+    tool = _mcp_tool({
+        "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": None},
+        "tags": {
+            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+            "default": None,
+        },
+        "mode": {"anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "null"}]},
+        "num": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+    })
+    schema = FunctionSchema.from_dict(tool)
+    props = schema.parameters["properties"]
+    assert props["limit"] == {"type": "integer"}
+    assert props["tags"] == {"type": "array", "items": {"type": "string"}}
+    assert props["mode"] == {"type": "string", "enum": ["a", "b"]}
+    assert props["num"] == {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+    annotations = schema.get_annotations()
+    assert annotations["limit"] == int | None
+    assert annotations["tags"] == list[str] | None
+    assert annotations["mode"] == Literal["a", "b"] | None
+    assert annotations["num"] == int | str | None
+
+
+def test_from_dict_type_lists() -> None:
+    """JSON Schema type lists (`["string", "null"]`, common in MCP servers) work."""
+    tool = _mcp_tool(
+        {
+            "name": {"type": ["string", "null"], "default": None},
+            "value": {"type": ["integer", "string"]},
+        },
+        required=["value"],
+    )
+    schema = FunctionSchema.from_dict(tool)
+    props = schema.parameters["properties"]
+    assert props["name"] == {"type": "string"}
+    assert props["value"] == {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+    sig = schema.to_python_signature()
+    assert sig.parameters["name"].annotation == str | None
+    assert sig.parameters["value"].annotation == int | str

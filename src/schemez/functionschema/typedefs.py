@@ -1,5 +1,5 @@
 import inspect
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 
 class PropertyBase(TypedDict, total=False):
@@ -148,30 +148,34 @@ def clean_property(
     Returns:
         Simplified Property compatible with OpenAI
     """
+    description = description or prop.get("description")
+    if isinstance(prop.get("type"), list):  # {"type": ["string", "null"]}
+        members = [{**prop, "type": t} for t in prop["type"]]
+        rest = {k: v for k, v in prop.items() if k != "type"}
+        return clean_property({**rest, "anyOf": members}, description)
     if "anyOf" in prop or "oneOf" in prop:
-        types = []
-        for subschema in prop.get("anyOf", prop.get("oneOf", [])):
-            if isinstance(subschema, dict):
-                types.append(subschema.get("type"))  # noqa: PERF401
-
-        # If null is allowed, treat as optional string
-        if "null" in types:
-            return _create_simple_property(
-                type_str="string",
-                description=description or prop.get("description"),
-                default=None,
-            )
-
-        # Get first non-null type or default to string
-        first_type = next((t for t in types if t != "null"), "string")
-        if first_type not in {"string", "number", "integer", "boolean"}:
-            first_type = "string"
-
-        return _create_simple_property(
-            type_str=first_type,  # Valid since we checked above
-            description=description or prop.get("description"),
-            default=prop.get("default"),
-        )
+        subschemas = [s for s in prop.get("anyOf", prop.get("oneOf", [])) if isinstance(s, dict)]
+        members = [s for s in subschemas if s.get("type") != "null"]
+        nullable = len(members) < len(subschemas)
+        default = None if nullable else prop.get("default")
+        if not members:
+            return _create_simple_property("string", description=description)
+        cleaned = [clean_property(m) for m in members]
+        if len(cleaned) == 1:  # `X | None`: X, the default None makes it optional
+            result = cleaned[0]
+        else:
+            unique: list[Property] = []
+            for c in cleaned:
+                if c not in unique:
+                    unique.append(c)
+            result = unique[0] if len(unique) == 1 else cast(Property, {"anyOf": unique})
+        if description is not None:
+            result["description"] = description
+        if default is not None:
+            result["default"] = default
+        else:
+            result.pop("default", None)
+        return result
 
     if prop.get("type") == "array":
         items = prop.get("items", {"type": "string"})
