@@ -77,3 +77,24 @@ async def test_execution_namespace_runs_the_tools(toolset: ToolsetCodeGenerator)
     namespace = toolset.generate_execution_namespace()
     assert await namespace["greet"](name="Ada") == "Hello, Ada!"
     assert await namespace["ping"]() == "pong"
+
+
+def lookup(key: str, mode: Literal["fast", "full"] = "fast") -> dict:
+    """Look a key up."""
+    return {}
+
+
+@pytest.mark.parametrize("output_type", ["stubs", "implementation"])
+def test_generated_signatures_resolve(output_type: str) -> None:
+    """Names used in generated annotations (`typing.Any`, `Literal`) are imported."""
+    import typing
+
+    toolset = ToolsetCodeGenerator.from_callables([greet, lookup])
+    code = toolset.generate_code(
+        base_url="http://example.com",
+        output_type=output_type,  # ty: ignore[invalid-argument-type]
+    )
+    namespace: dict[str, typing.Any] = {}
+    exec(compile(code, "<generated>", "exec"), namespace)
+    for name in ("greet", "lookup"):
+        typing.get_type_hints(namespace[name])

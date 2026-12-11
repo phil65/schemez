@@ -31,7 +31,8 @@ HTTP_IMPORTS = '''"""Generated HTTP tool client code."""
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
-from typing import Any
+import typing
+from typing import Any, Literal
 import httpx2
 
 '''
@@ -41,7 +42,8 @@ FASTMCP_IMPORTS = '''"""Generated FastMCP tool client code."""
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
-from typing import Any
+import typing
+from typing import Any, Literal
 from fastmcp import Client
 
 '''
@@ -50,7 +52,8 @@ STUB_IMPORTS = '''"""Generated tool stubs for LLM consumption."""
 
 from __future__ import annotations
 
-from typing import Any
+import typing
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
