@@ -86,3 +86,22 @@ def test_load_openapi_spec_from_file_resolves_refs(tmp_path: Path, suffix: str) 
     path.write_text(json.dumps(spec))
     loaded = load_openapi_spec(path)
     assert loaded["components"]["schemas"]["Pet"] == {"type": "object", "title": "Pet"}
+
+
+def test_yaml_spec_cannot_construct_python_objects(tmp_path: Path) -> None:
+    """Specs (and their external refs) are untrusted: the YAML loader must be safe."""
+    spec = tmp_path / "spec.yaml"
+    spec.write_text("openapi: 3.0.0\ninfo: !!python/object/apply:os.getpid []\npaths: {}\n")
+    with pytest.raises(Exception, match="python/object"):
+        load_openapi_spec(spec)
+
+
+def test_yaml_external_ref_cannot_construct_python_objects(tmp_path: Path) -> None:
+    (tmp_path / "pet.yaml").write_text("type: !!python/object/apply:os.getpid []\n")
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        "openapi: 3.0.0\ninfo: {title: t, version: '1'}\npaths: {}\n"
+        "components:\n  schemas:\n    Pet:\n      $ref: pet.yaml\n"
+    )
+    loaded = load_openapi_spec(spec)
+    assert not isinstance(loaded["components"]["schemas"]["Pet"].get("type"), int)

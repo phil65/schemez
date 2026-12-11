@@ -39,7 +39,7 @@ def load_openapi_spec(url_or_path: JoinablePathLike, timeout: float = 30.0) -> d
         spec = anyenv.load_json(content)
     except anyenv.JsonLoadError:
         # Fall back to YAML
-        spec = yamling.load_yaml(content, verify_type=dict)
+        spec = yamling.load_yaml(content, mode="safe", verify_type=dict)
 
     return resolve_openapi_refs(spec, base_url, timeout)
 

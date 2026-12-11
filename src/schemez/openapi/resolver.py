@@ -137,7 +137,7 @@ class OpenAPIResolver:
                 from upath import UPath
 
                 content = UPath(url).read_text(encoding="utf-8")
-            doc = yamling.load_yaml(content, verify_type=dict)
+            doc = yamling.load_yaml(content, mode="safe", verify_type=dict)
         except Exception as e:  # noqa: BLE001
             logger.warning("Failed to fetch %s: %s", url, e)
             return None
