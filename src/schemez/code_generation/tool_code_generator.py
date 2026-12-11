@@ -1,6 +1,8 @@
 """Meta-resource provider that exposes tools through Python execution."""
 
 from dataclasses import dataclass
+import keyword
+import re
 from typing import TYPE_CHECKING, Any
 
 from schemez import create_schema
@@ -19,6 +21,18 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from schemez.functionschema import FunctionSchema, SchemaType
+
+
+def to_identifier(name: str) -> str:
+    """A Python identifier for a tool name (`resolve-library-id` -> `resolve_library_id`).
+
+    Characters not allowed in identifiers become `_`, a leading digit gets a `_` prefix
+    and keywords a `_` suffix (`import` -> `import_`).
+    """
+    ident = re.sub(r"\W", "_", name) or "_"
+    if ident[0].isdigit():
+        ident = f"_{ident}"
+    return f"{ident}_" if keyword.iskeyword(ident) else ident
 
 
 @dataclass
@@ -65,14 +79,32 @@ class ToolCodeGenerator:
             return get_object_name(self.callable, "unknown")
         return self.schema.name
 
-    def get_function_signature(self) -> str:
-        """Assembles a signature for given generator, excluding (async) def."""
-        return f"{self.name}{self.schema.to_python_signature()}"
+    @property
+    def python_name(self) -> str:
+        """Name of the tool as a Python identifier (for generated code and namespaces)."""
+        return to_identifier(self.name)
 
-    def get_function_definition(self, include_docstrings: bool = True) -> str:
-        """Extract function definition using FunctionSchema."""
+    def get_function_signature(self, name: str | None = None) -> str:
+        """Assembles a signature for given generator, excluding (async) def.
+
+        Args:
+            name: Function name to use (default: `python_name`)
+        """
+        return f"{name or self.python_name}{self.schema.to_python_signature()}"
+
+    def get_function_definition(
+        self,
+        include_docstrings: bool = True,
+        name: str | None = None,
+    ) -> str:
+        """Extract function definition using FunctionSchema.
+
+        Args:
+            include_docstrings: Add the tool description below the signature
+            name: Function name to use (default: `python_name`)
+        """
         parts = []
-        parts.append(f"async def {self.get_function_signature()}")
+        parts.append(f"async def {self.get_function_signature(name)}")
         if include_docstrings and self.schema.description:
             lines = self.schema.description.split("\n")
             parts.extend(f"    {i.strip()}" for i in lines if i.strip())
@@ -84,7 +116,7 @@ class ToolCodeGenerator:
             if self.schema.returns.get("type") not in {"object", "array"}:
                 return None
 
-            class_name = f"{self.name.title()}Response"
+            class_name = f"{self.python_name.title()}Response"
             model_code = self.schema.to_return_model_code(class_name=class_name)
             return model_code.strip() or None
 
@@ -97,7 +129,7 @@ class ToolCodeGenerator:
             if not self.schema.parameters.get("properties"):
                 return None
 
-            class_name = f"{self.name.title()}Params"
+            class_name = f"{self.python_name.title()}Params"
             model_code = self.schema.to_parameter_model_code(class_name=class_name)
             return model_code.strip() or None
 

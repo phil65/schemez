@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from schemez import log
 from schemez.code_generation.namespace_callable import NamespaceCallable
-from schemez.code_generation.tool_code_generator import ToolCodeGenerator
+from schemez.code_generation.tool_code_generator import ToolCodeGenerator, to_identifier
 from schemez.helpers import model_to_python_code
 
 
@@ -194,14 +194,29 @@ class ToolsetCodeGenerator:
         generators = [ToolCodeGenerator.from_schema(schema) for schema in schemas]
         return cls(generators, include_docstrings)
 
+    def python_names(self) -> list[str]:
+        """Python identifiers of the tools, one per generator, without duplicates.
+
+        Tool names that aren't identifiers are converted (`resolve-library-id` ->
+        `resolve_library_id`); a name taken by an earlier tool gets a suffix (`get_x_2`).
+        """
+        names: list[str] = []
+        for generator in self.generators:
+            name = base = generator.python_name
+            i = 2
+            while name in names:
+                name, i = f"{base}_{i}", i + 1
+            names.append(name)
+        return names
+
     def generate_tool_description(self) -> str:
         """Generate comprehensive tool description with available functions."""
         if not self.generators:
             return "Execute Python code (no tools available)"
 
         parts = ["Available functions:"]
-        for generator in self.generators:
-            desc = generator.get_function_definition(self.include_docstrings)
+        for generator, name in zip(self.generators, self.python_names(), strict=True):
+            desc = generator.get_function_definition(self.include_docstrings, name=name)
             parts.append(desc)
         return "\n".join(parts)
 
@@ -213,8 +228,8 @@ class ToolsetCodeGenerator:
         """
         namespace: dict[str, Any] = {"__builtins__": __builtins__, "_result": None}
         # Add tool functions - all generators must have callables for execution
-        for generator in self.generators:
-            namespace[generator.name] = NamespaceCallable.from_generator(generator)
+        for generator, name in zip(self.generators, self.python_names(), strict=True):
+            namespace[name] = NamespaceCallable.from_generator(generator)
         # Add generated model classes to namespace
         if models_code := self.generate_return_models():
             with contextlib.suppress(Exception):
@@ -311,14 +326,14 @@ async def close_all_mcp_connections():
         model_stubs_parts: list[str] = []
         explicit_stubs_parts: list[str] = []
 
-        for generator in self.generators:
+        for generator, fn_name in zip(self.generators, self.python_names(), strict=True):
             # Generate input model from schema parameters
             input_class_name = None
             try:
                 params = generator.schema.parameters
                 if params.get("properties"):
-                    words = [word.title() for word in generator.name.split("_")]
-                    input_class_name = f"{''.join(words)}Input"
+                    words = [word.title() for word in fn_name.split("_")]
+                    input_class_name = to_identifier(f"{''.join(words)}Input")
                     if model_code := model_to_python_code(params, class_name=input_class_name):
                         cleaned_model = clean_generated_code(model_code)
                         models_parts.append(cleaned_model)
@@ -329,7 +344,7 @@ async def close_all_mcp_connections():
             if input_class_name:
                 if client_type == "fastmcp":
                     http_method = f'''
-async def {generator.name}(input: {input_class_name}) -> Any:
+async def {fn_name}(input: {input_class_name}) -> Any:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Args:
@@ -343,7 +358,7 @@ async def {generator.name}(input: {input_class_name}) -> Any:
 '''
                 else:
                     http_method = f'''
-async def {generator.name}(input: {input_class_name}) -> str:
+async def {fn_name}(input: {input_class_name}) -> str:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Args:
@@ -363,7 +378,7 @@ async def {generator.name}(input: {input_class_name}) -> str:
 '''
             elif client_type == "fastmcp":
                 http_method = f'''
-async def {generator.name}() -> Any:
+async def {fn_name}() -> Any:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Returns:
@@ -374,7 +389,7 @@ async def {generator.name}() -> Any:
 '''
             else:
                 http_method = f'''
-async def {generator.name}() -> str:
+async def {fn_name}() -> str:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Returns:
@@ -390,7 +405,7 @@ async def {generator.name}() -> str:
 '''
             http_methods_parts.append(http_method)
             # Generate clean method with natural signature
-            signature_str = generator.get_function_signature()
+            signature_str = generator.get_function_signature(fn_name)
             params = generator.schema.parameters
             param_names = list(params.get("properties", {}).keys())
             if client_type == "fastmcp":
@@ -429,7 +444,7 @@ async def {signature_str}:
             # Generate model-based stub
             if input_class_name:
                 model_stub = f'''
-async def {generator.name}(input: {input_class_name}) -> Any:
+async def {fn_name}(input: {input_class_name}) -> Any:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Args:
@@ -442,7 +457,7 @@ async def {generator.name}(input: {input_class_name}) -> Any:
 '''
             else:  # no parameters: no input model, but the tool still exists
                 model_stub = f'''
-async def {generator.name}() -> Any:
+async def {fn_name}() -> Any:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Returns:

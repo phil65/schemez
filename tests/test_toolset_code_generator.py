@@ -98,3 +98,41 @@ def test_generated_signatures_resolve(output_type: str) -> None:
     exec(compile(code, "<generated>", "exec"), namespace)
     for name in ("greet", "lookup"):
         typing.get_type_hints(namespace[name])
+
+
+async def find(query: str) -> str:
+    """Find something."""
+    return query
+
+
+@pytest.fixture
+def odd_names() -> ToolsetCodeGenerator:
+    """Tool names as MCP servers use them: dashes, keywords, digits, collisions."""
+    from schemez import ToolCodeGenerator, create_schema
+
+    names = ["resolve-library-id", "import", "2fa", "get-x", "get_x"]
+    return ToolsetCodeGenerator([
+        ToolCodeGenerator(create_schema(find, name_override=n), find, name_override=n)
+        for n in names
+    ])
+
+
+def test_tool_names_become_identifiers(odd_names: ToolsetCodeGenerator) -> None:
+    desc = odd_names.generate_tool_description()
+    for name in ["resolve_library_id", "import_", "_2fa", "get_x", "get_x_2"]:
+        assert f"async def {name}(*, query: str) -> str" in desc
+    namespace = odd_names.generate_execution_namespace()
+    assert {"resolve_library_id", "import_", "_2fa", "get_x", "get_x_2"} <= namespace.keys()
+
+
+@pytest.mark.parametrize("args_format", ["model", "explicit"])
+@pytest.mark.parametrize("output_type", ["stubs", "implementation"])
+@pytest.mark.parametrize("client_type", ["http", "fastmcp"])
+def test_odd_tool_names_generate_valid_code(
+    odd_names: ToolsetCodeGenerator, args_format: str, output_type: str, client_type: str
+) -> None:
+    code = odd_names.generate_structured_code(client_type=client_type)  # type: ignore[arg-type]
+    source = code.get_client_code(args_format, output_type, client_type)  # type: ignore[arg-type]
+    ast.parse(source)
+    if output_type == "implementation":  # the wire name is still used for the call
+        assert "resolve-library-id" in source
