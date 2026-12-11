@@ -21,3 +21,10 @@ def test_code_models_validate_syntax(model: type[PythonCode], valid: str, invali
     assert model(code=valid).code == valid
     with pytest.raises(ValidationError, match="Invalid"):
         model(code=invalid)
+
+
+def test_yaml_code_validation_constructs_no_python_objects() -> None:
+    """Validating YAML must not resolve `!!python/...` tags (the unsafe loader runs code)."""
+    pytest.importorskip("yamling")
+    with pytest.raises(ValidationError):
+        YAMLCode(code="cmd: !!python/name:os.system\n")

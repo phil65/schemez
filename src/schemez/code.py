@@ -31,8 +31,8 @@ class YAMLCode(BaseCode):
         import yamling
 
         try:
-            yamling.load(code, mode="yaml")
-        except yamling.ParsingError as e:
+            yamling.load_yaml(code, mode="safe")  # syntax only, never build objects
+        except (yamling.ParsingError, yamling.YAMLError) as e:
             msg = f"Invalid YAML syntax: {e}"
             raise ValueError(msg) from e
         else:
