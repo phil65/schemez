@@ -1,13 +1,13 @@
 """Module for creating OpenAI function schemas from Python functions."""
 
-from collections.abc import (
-    Callable,  # noqa: TC003
-    Sequence,  # noqa: F401
-)
+import collections.abc
+from collections.abc import Callable  # noqa: TC003
+import copy
 import dataclasses
 from datetime import date, datetime, time, timedelta, timezone
 import decimal
 import enum
+import functools
 import inspect
 import ipaddress
 from pathlib import Path
@@ -26,13 +26,19 @@ from typing import (
 )
 from uuid import UUID
 
+import annotated_types
+from pydantic import TypeAdapter
+from pydantic.fields import FieldInfo
+from pydantic_core import to_jsonable_python
+
 from schemez import log
 from schemez.introspection import get_resolved_hints
 
 
 if typing.TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from pydantic import BaseModel
-    from pydantic.fields import FieldInfo
 
     from schemez.functionschema.typedefs import Property
 
@@ -85,6 +91,8 @@ def resolve_type_annotation(
     """
     ctx = _Context(defs={} if defs is None else defs)
     schema = _resolve(typ, ctx, is_parameter=is_parameter, optional=default is None)
+    # a description from `Annotated[..., Field(description=...)]` wins (as in pydantic-ai)
+    description = schema.pop("description", description)
     if description and (hint := _description_hint(typ)):
         description = f"{description} ({hint})"
     schema = _with_meta(schema, description, default)
@@ -96,13 +104,66 @@ def resolve_type_annotation(
 def _with_meta(schema: dict[str, Any], description: str | None, default: Any) -> dict[str, Any]:
     if description is not None:
         schema["description"] = description
-    if default is not _EMPTY and default is not None:
-        is_scalar = isinstance(default, _JSON_SCALARS)
-        is_container = isinstance(default, list | tuple | dict)
-        if (is_scalar and schema.get("type") not in {"array", "object"}) or (
-            is_container and schema.get("type") in {"array", "object"}
-        ):
-            schema["default"] = default.value if isinstance(default, enum.Enum) else default
+    if default is _EMPTY or default is None:
+        return schema
+    try:  # enums, paths, dates, tuples, sets, ... as JSON values
+        value = to_jsonable_python(default)
+    except Exception:  # noqa: BLE001
+        return schema
+    is_scalar = isinstance(value, _JSON_SCALARS)
+    is_container = isinstance(value, list | dict)
+    if (is_scalar and schema.get("type") not in {"array", "object"}) or (
+        is_container and schema.get("type") in {"array", "object"}
+    ):
+        schema["default"] = value
+    return schema
+
+
+_NUMERIC_CONSTRAINTS = {
+    "gt": "exclusiveMinimum",
+    "ge": "minimum",
+    "lt": "exclusiveMaximum",
+    "le": "maximum",
+    "multiple_of": "multipleOf",
+}
+_LENGTH_KEYS = {
+    "string": ("minLength", "maxLength"),
+    "array": ("minItems", "maxItems"),
+    "object": ("minProperties", "maxProperties"),
+}
+
+
+def _apply_metadata(schema: dict[str, Any], metadata: Sequence[Any]) -> dict[str, Any]:
+    """Add constraints and docs of `Annotated` metadata / `Field()` to a schema.
+
+    Handles `FieldInfo` (description, examples, dict `json_schema_extra` and its
+    constraints) and `annotated_types` constraints (`Ge`, `MinLen`, `Interval`, ...,
+    and pydantic's `pattern`), the keywords pydantic writes for them.
+    """
+    for item in metadata:
+        if isinstance(item, FieldInfo):
+            _apply_metadata(schema, item.metadata)
+            if item.description is not None:
+                schema["description"] = item.description
+            if item.examples is not None:
+                schema["examples"] = to_jsonable_python(item.examples)
+            if isinstance(item.json_schema_extra, dict):
+                schema.update(item.json_schema_extra)
+            continue
+        if not isinstance(item, annotated_types.BaseMetadata | annotated_types.GroupedMetadata):
+            continue
+        parts = item if isinstance(item, annotated_types.GroupedMetadata) else [item]
+        for part in parts:
+            for attr, key in _NUMERIC_CONSTRAINTS.items():
+                if (value := getattr(part, attr, None)) is not None:
+                    schema[key] = value
+            min_key, max_key = _LENGTH_KEYS.get(schema.get("type", ""), (None, None))
+            if min_key and (value := getattr(part, "min_length", None)) is not None:
+                schema[min_key] = value
+            if max_key and (value := getattr(part, "max_length", None)) is not None:
+                schema[max_key] = value
+            if isinstance(pattern := getattr(part, "pattern", None), str):
+                schema["pattern"] = pattern
     return schema
 
 
@@ -237,6 +298,7 @@ def _object_schema(typ: Any, ctx: _Context, is_parameter: bool) -> dict[str, Any
                 is_parameter=is_parameter,
                 optional=field_default is None,
             )
+            _apply_metadata(prop, [field_info])
             name = _input_name(typ, field_name, field_info)
             properties[name] = _with_meta(prop, field_info.description, field_default)
             if field_info.is_required():
@@ -279,7 +341,8 @@ def _resolve(  # noqa: PLR0911
     args = get_args(typ)
 
     if origin is Annotated:
-        return _resolve(args[0], ctx, is_parameter=is_parameter, optional=optional)
+        schema = _resolve(args[0], ctx, is_parameter=is_parameter, optional=optional)
+        return _apply_metadata(schema, args[1:])
 
     # Union types (including Optional)
     if origin in {typing.Union, types.UnionType}:  # pyright: ignore
@@ -304,18 +367,9 @@ def _resolve(  # noqa: PLR0911
     if dataclasses.is_dataclass(typ) or typing.is_typeddict(typ):
         return _resolve_class_fields(typ, ctx, is_parameter)
 
-    # Mappings
-    if origin in {dict, typing.Dict} or (  # noqa: UP006
-        origin is not None and isinstance(origin, type) and issubclass(origin, dict)
-    ):
-        schema: dict[str, Any] = {"type": "object"}
-        if is_parameter:  # Only add additionalProperties for parameters
-            min_dict_args = 2
-            if len(args) >= min_dict_args and args[1] is not Any:
-                schema["additionalProperties"] = _resolve(args[1], ctx, is_parameter=True)
-            else:
-                schema["additionalProperties"] = True
-        return schema
+    if isinstance(origin, type) and issubclass(origin, collections.abc.Mapping):
+        value_type = args[1] if len(args) >= 2 else Any  # noqa: PLR2004
+        return _mapping_schema(value_type, ctx, is_parameter=is_parameter)
 
     # Fixed-length tuples
     if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):  # noqa: PLR2004
@@ -324,19 +378,8 @@ def _resolve(  # noqa: PLR0911
         items = [_resolve(t, ctx, is_parameter=is_parameter) for t in args]
         return {"type": "array", "prefixItems": items, "minItems": len(args), "maxItems": len(args)}
 
-    # Sequences
-    if origin in {
-        list,
-        set,
-        tuple,
-        frozenset,
-        typing.List,  # noqa: UP006  # pyright: ignore
-        typing.Set,  # noqa: UP006  # pyright: ignore
-    } or (
-        origin is not None
-        and origin.__module__ == "collections.abc"
-        and origin.__name__ in {"Sequence", "MutableSequence", "Collection"}
-    ):
+    # Sequences, sets and other iterables (list[int], Iterable[str], deque[int], ...)
+    if isinstance(origin, type) and _is_array_class(origin):
         item_type = args[0] if args else Any
         return {"type": "array", "items": _resolve(item_type, ctx, is_parameter=is_parameter)}
 
@@ -346,38 +389,76 @@ def _resolve(  # noqa: PLR0911
 
     if issubclass(typ, enum.Enum):
         return _enum_schema([e.value for e in typ])
-    if typ in {list, set, frozenset, tuple}:
-        return {"type": "array", "items": {}}
-    if typ is dict:
-        schema = {"type": "object"}
-        if is_parameter:
-            schema["additionalProperties"] = True
-        return schema
-    if typ in {str, Path, UUID, re.Pattern, timedelta, timezone, bytes, bytearray}:
-        return {"type": "string"}
-    if typ in {ipaddress.IPv4Address, ipaddress.IPv6Address}:
-        return {"type": "string"}
-    if typ is bool:
+    if hasattr(typ, "model_fields"):  # pydantic model
+        return _resolve_class_fields(typ, ctx, is_parameter)
+    return _class_schema(typ, ctx, is_parameter=is_parameter)
+
+
+def _class_schema(typ: type, ctx: _Context, *, is_parameter: bool) -> dict[str, Any]:  # noqa: PLR0911
+    """Schema of a plain (non-generic) class; subclasses map like their base."""
+    if issubclass(typ, bool):
         return {"type": "boolean"}
-    if typ is int:
+    if issubclass(typ, int):
         return {"type": "integer"}
-    if typ in {float, decimal.Decimal}:
+    if issubclass(typ, float | decimal.Decimal):
         return {"type": "number"}
-    if typ is datetime:
+    if issubclass(typ, datetime):
         return {"type": "string", "format": "date-time"}
-    if typ is date:
+    if issubclass(typ, date):
         return {"type": "string", "format": "date"}
-    if typ is time:
+    if issubclass(typ, time):
         return {"type": "string", "format": "time"}
+    if issubclass(
+        typ,
+        str | bytes | bytearray | Path | UUID | re.Pattern | timedelta | timezone,
+    ) or typ in {ipaddress.IPv4Address, ipaddress.IPv6Address}:
+        return {"type": "string"}
     if typ is complex:
         return {
             "type": "object",
             "properties": {"real": {"type": "number"}, "imag": {"type": "number"}},
         }
-    if hasattr(typ, "model_fields"):  # pydantic model
-        return _resolve_class_fields(typ, ctx, is_parameter)
-    # Default to object for unknown types
-    return {"type": "object"}
+    if issubclass(typ, collections.abc.Mapping):
+        return _mapping_schema(Any, ctx, is_parameter=is_parameter)
+    if _is_array_class(typ):
+        return {"type": "array", "items": {}}
+    # anything pydantic knows (HttpUrl, SecretStr, NamedTuple, ...), else an object
+    return _pydantic_schema(typ)
+
+
+def _is_array_class(cls: type) -> bool:
+    """Iterable classes that are JSON arrays (not strings, mappings, ranges, NamedTuples)."""
+    return (
+        issubclass(cls, collections.abc.Iterable)
+        and not issubclass(cls, str | bytes | bytearray | range | collections.abc.Mapping)
+        and not (issubclass(cls, tuple) and hasattr(cls, "_fields"))
+    )
+
+
+def _mapping_schema(value_type: Any, ctx: _Context, *, is_parameter: bool) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object"}
+    if is_parameter:  # Only add additionalProperties for parameters
+        if value_type is Any:
+            schema["additionalProperties"] = True
+        else:
+            schema["additionalProperties"] = _resolve(value_type, ctx, is_parameter=True)
+    return schema
+
+
+def _pydantic_schema(typ: type) -> dict[str, Any]:
+    return copy.deepcopy(_cached_pydantic_schema(typ))
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_pydantic_schema(typ: type) -> dict[str, Any]:
+    try:
+        schema = TypeAdapter(typ).json_schema()
+    except Exception:  # noqa: BLE001
+        return {"type": "object"}
+    if "$defs" in schema or "$ref" in schema:  # nothing to put the definitions in
+        return {"type": "object"}
+    schema.pop("title", None)
+    return schema
 
 
 def determine_function_type(func: Callable[..., Any]) -> FunctionType:

@@ -1,7 +1,18 @@
 """Simple-mode schemas for postponed annotations, unions, literals and recursion."""
 
+from collections import deque  # noqa: TC003
+from collections.abc import (  # noqa: TC003
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Sequence,
+    Set as AbstractSet,
+)
 import dataclasses
+import datetime as dt
 import enum
+import json
+from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 import pydantic
@@ -205,3 +216,140 @@ def test_pydantic_fields_without_alias_validation_keep_names() -> None:
     assert list(schema["properties"]) == ["tool_name"]
     assert schema["required"] == ["tool_name"]
     assert pydantic.validate_call(call_tool)(call={"tool_name": "x"}) == "x"
+
+
+def test_abstract_collections_map_to_arrays_and_objects() -> None:
+    def f(
+        a: Mapping[str, int],
+        b: MutableMapping[str, str],
+        c: Iterable[str],
+        d: AbstractSet[int],
+        e: deque[int],
+        g: Sequence,
+        h: Mapping,
+    ) -> None:
+        pass
+
+    props = _props(f)
+    assert props["a"] == {"type": "object", "additionalProperties": {"type": "integer"}}
+    assert props["b"] == {"type": "object", "additionalProperties": {"type": "string"}}
+    assert props["c"] == {"type": "array", "items": {"type": "string"}}
+    assert props["d"] == {"type": "array", "items": {"type": "integer"}}
+    assert props["e"] == {"type": "array", "items": {"type": "integer"}}
+    assert props["g"] == {"type": "array", "items": {}}
+    assert props["h"] == {"type": "object", "additionalProperties": True}
+
+
+class MyStr(str):
+    __slots__ = ()
+
+
+class MyInt(int):
+    pass
+
+
+def test_scalar_subclasses_and_pydantic_types() -> None:
+    from pydantic import HttpUrl, SecretStr, TypeAdapter
+
+    def f(a: MyStr, b: MyInt, url: HttpUrl, token: SecretStr) -> None:
+        pass
+
+    props = _props(f)
+    assert props["a"] == {"type": "string"}
+    assert props["b"] == {"type": "integer"}
+    assert props["url"] == TypeAdapter(HttpUrl).json_schema()
+    assert props["token"] == TypeAdapter(SecretStr).json_schema()
+
+
+def test_annotated_field_metadata_is_kept() -> None:
+    from typing import Annotated
+
+    def f(
+        count: Annotated[int, Field(description="How many", ge=1, le=10)],
+        name: Annotated[str, Field(min_length=2, pattern="^[a-z]+$")] = "ab",
+        tags: Annotated[list[str], Field(max_length=3)] = [],  # noqa: B006
+    ) -> None:
+        """Do it.
+
+        Args:
+            count: Docstring text, the Field description wins.
+            name: The name.
+            tags: The tags.
+        """
+
+    props = _props(f)
+    assert props["count"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "description": "How many",
+    }
+    assert props["name"] == {
+        "type": "string",
+        "minLength": 2,
+        "pattern": "^[a-z]+$",
+        "description": "The name.",
+        "default": "ab",
+    }
+    assert props["tags"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "maxItems": 3,
+        "description": "The tags.",
+        "default": [],
+    }
+
+
+def test_field_as_parameter_default() -> None:
+    def f(
+        a: int = Field(3, description="desc a"),
+        b: str = Field(description="required b"),
+        c: list[int] = Field(default_factory=list),  # noqa: B008
+    ) -> None:
+        pass
+
+    schema = create_schema(f)
+    props = schema.parameters["properties"]
+    assert props["a"] == {"type": "integer", "description": "desc a", "default": 3}
+    assert props["b"] == {"type": "string", "description": "required b"}
+    assert props["c"] == {"type": "array", "items": {"type": "integer"}}
+    assert schema.required == ["b"]
+
+
+def test_nested_model_field_constraints() -> None:
+    class Opts(BaseModel):
+        limit: int = Field(5, ge=1, description="Max results")
+        query: str = Field(min_length=1)
+
+    def f(opts: Opts) -> None:
+        pass
+
+    props = _props(f)
+    assert props["opts"]["properties"] == {
+        "limit": {"type": "integer", "minimum": 1, "description": "Max results", "default": 5},
+        "query": {"type": "string", "minLength": 1},
+    }
+
+
+def test_defaults_are_json_serializable() -> None:
+    class Mode(enum.Enum):
+        FAST = "fast"
+        SLOW = "slow"
+
+    def f(
+        modes: list[Mode] = [Mode.FAST],  # noqa: B006
+        by_name: dict[str, Mode] = {"x": Mode.SLOW},  # noqa: B006
+        path: Path = Path("out"),
+        when: dt.date = dt.date(2026, 1, 2),
+        ids: tuple[int, ...] = (1, 2),
+    ) -> None:
+        pass
+
+    schema = create_schema(f)
+    json.dumps(schema.model_dump_openai())
+    props = schema.parameters["properties"]
+    assert props["modes"]["default"] == ["fast"]
+    assert props["by_name"]["default"] == {"x": "slow"}
+    assert props["path"]["default"] == "out"
+    assert props["when"]["default"] == "2026-01-02"
+    assert props["ids"]["default"] == [1, 2]

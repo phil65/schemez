@@ -8,11 +8,12 @@ import functools
 import inspect
 import operator
 import typing
-from typing import Any, Literal, cast, get_args
+from typing import Annotated, Any, Literal, cast, get_args
 
 import pydantic
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema
+from pydantic_core import PydanticUndefined
 
 from schemez import log
 from schemez.functionschema.helpers import (
@@ -514,8 +515,9 @@ def _create_schema_simple(
     sig = get_signature(func)
     docstring = docstring_parser.parse(func.__doc__ or "")
 
-    # Clean type hints without extras; unresolvable ones stay strings (schema `{}`)
-    hints = get_resolved_hints(func, include_extras=False)
+    # Annotated metadata (Field descriptions, constraints) is kept;
+    # unresolvable hints stay strings (schema `{}`)
+    hints = get_resolved_hints(func, include_extras=True)
 
     parameters: ToolParameters = {"type": "object", "properties": {}}
     required: list[str] = []
@@ -548,15 +550,22 @@ def _create_schema_simple(
             None,
         )
 
+        default = param.default
+        is_required = default is inspect.Parameter.empty
+        if isinstance(default, FieldInfo):  # `x: int = Field(3, description=...)`
+            param_type = Annotated[param_type, default]
+            is_required = default.is_required()
+            has_value = default.default is not PydanticUndefined
+            default = default.default if has_value else inspect.Parameter.empty
         parameters["properties"][name] = resolve_type_annotation(
             param_type,
             description=param_doc,
-            default=param.default,
+            default=default,
             is_parameter=True,
             defs=defs,
         )
 
-        if param.default is inspect.Parameter.empty:
+        if is_required:
             required.append(name)
 
     if required:  # Add required fields to parameters if any exist
