@@ -77,8 +77,8 @@ schema = create_schema(search_users)
 schema.name  # "search_users"
 schema.description  # "Search for users."
 schema.parameters["properties"]["status"]
-# {'type': 'string', 'description': 'User status filter',
-#  'enum': ['active', 'inactive'], 'default': 'active'}
+# {'type': 'string', 'enum': ['active', 'inactive'],
+#  'description': 'User status filter', 'default': 'active'}
 
 schema.model_dump_openai()  # {"type": "function", "function": {...}}
 schema.to_python_signature()
