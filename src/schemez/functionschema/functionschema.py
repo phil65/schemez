@@ -158,7 +158,8 @@ class FunctionSchema(pydantic.BaseModel):
         mapping JSON schema types back to their Python equivalents.
         """
         model = self.create_parameter_model()
-        param_type = TYPE_MAP.get(self.returns.get("type", "string"), Any)
+        # No return schema (e.g. an MCP tool without an output schema): anything.
+        param_type = TYPE_MAP.get(self.returns.get("type"), Any)
         return pydantic_model_to_signature(model, param_type)
 
     def to_return_model_code(self, class_name: str | None = None) -> str:

@@ -346,3 +346,18 @@ def test_from_dict_type_lists() -> None:
     sig = schema.to_python_signature()
     assert sig.parameters["name"].annotation == str | None
     assert sig.parameters["value"].annotation == int | str
+
+
+def test_empty_return_schema_gives_any() -> None:
+    """A tool without an output schema (e.g. MCP) returns anything, not a string."""
+    from typing import Any
+
+    from schemez import FunctionSchema
+
+    schema = FunctionSchema.from_dict({
+        "name": "t",
+        "description": "d",
+        "parameters": {"type": "object", "properties": {}},
+    })
+    schema = schema.model_copy(update={"returns": {}})
+    assert schema.to_python_signature().return_annotation is Any
