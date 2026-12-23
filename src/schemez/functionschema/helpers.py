@@ -173,7 +173,7 @@ def _description_hint(typ: Any) -> str | None:
         if get_origin(typ) is Annotated:
             typ = get_args(typ)[0]
             continue
-        if get_origin(typ) in {typing.Union, types.UnionType}:  # pyright: ignore
+        if get_origin(typ) in {typing.Union, types.UnionType}:
             members = [t for t in get_args(typ) if t is not type(None)]
             if len(members) == 1:
                 typ = members[0]
@@ -345,7 +345,7 @@ def _resolve(  # noqa: PLR0911
         return _apply_metadata(schema, args[1:])
 
     # Union types (including Optional)
-    if origin in {typing.Union, types.UnionType}:  # pyright: ignore
+    if origin in {typing.Union, types.UnionType}:
         has_none = type(None) in args
         members = [t for t in args if t is not type(None)]
         if not members:
@@ -500,7 +500,7 @@ def is_optional_type(typ: type) -> TypeGuard[type]:
         True if the type is Optional, False otherwise
     """
     origin = get_origin(typ)
-    if origin not in {typing.Union, types.UnionType}:  # pyright: ignore
+    if origin not in {typing.Union, types.UnionType}:
         return False
     args = get_args(typ)
     # Check if any of the union members is None or NoneType

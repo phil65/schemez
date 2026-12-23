@@ -92,7 +92,7 @@ def test_from_dict_function_only() -> None:
     schema = FunctionSchema.from_dict(func_schema)
 
     assert schema.name == "get_weather"
-    assert schema.parameters["properties"]["unit"]["enum"] == ["C", "F"]  # pyright: ignore
+    assert schema.parameters["properties"]["unit"]["enum"] == ["C", "F"]
     assert schema.required == ["location"]
 
 

@@ -439,10 +439,10 @@ def _create_schema_pydantic(
             # Create field info
             required = param.default is inspect.Parameter.empty
             if required:
-                field_info = FieldInfo.from_annotation(annotation)  # pyright: ignore[reportArgumentType]
+                field_info = FieldInfo.from_annotation(annotation)
                 fallback_required_fields.append(name)
             else:
-                field_info = FieldInfo.from_annotated_attribute(annotation, param.default)  # pyright: ignore[reportArgumentType]
+                field_info = FieldInfo.from_annotated_attribute(annotation, param.default)
 
             if name in param_descriptions:  # Add description from docstring if available
                 field_info.description = param_descriptions[name]
