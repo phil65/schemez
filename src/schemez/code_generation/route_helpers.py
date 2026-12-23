@@ -2,10 +2,11 @@
 
 import asyncio
 import inspect
-from typing import TYPE_CHECKING, Any
+import keyword
+from types import NoneType
+from typing import TYPE_CHECKING, Any, get_args
 
 from schemez.helpers import get_object_name
-from schemez.schema_to_type.simple_impl import json_schema_to_base_model
 
 
 if TYPE_CHECKING:
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 
 def create_param_model(parameters_schema: dict[str, Any]) -> type[BaseModel] | None:
-    """Create Pydantic model for parameter validation using schemez.
+    """Create Pydantic model for parameter validation.
 
     Args:
         parameters_schema: JSON schema for tool parameters
@@ -24,9 +25,12 @@ def create_param_model(parameters_schema: dict[str, Any]) -> type[BaseModel] | N
     Returns:
         Pydantic model class or None if no parameters
     """
-    if parameters_schema.get("properties"):
-        return json_schema_to_base_model(parameters_schema)
-    return None
+    if not parameters_schema.get("properties"):
+        return None
+    import oxmodel
+
+    # Without formats: the tools get dates as they are in the request, as text.
+    return oxmodel.load(parameters_schema, class_name="ToolInput", formats=False)
 
 
 _BUILTIN_TYPES: dict[Any, str] = {t: t.__name__ for t in (str, int, float, bool, list, dict)}
@@ -42,9 +46,19 @@ def generate_func_code(model_fields: dict[str, FieldInfo]) -> str:
         Generated function code as string
     """
     route_params = []
-    for name, field_info in model_fields.items():
+    kwargs = []
+    for field_name, field_info in model_fields.items():
+        # The model calls a parameter `schema` `schema_`, with the real name as alias.
+        name = field_info.alias or field_name
+        if not name.isidentifier() or keyword.iskeyword(name):
+            name = field_name
+        kwargs.append(f'"{field_name}": {name}')
         # Only builtins resolve in the handler's namespace (enums, models: Any)
-        type_name = _BUILTIN_TYPES.get(field_info.annotation, "Any")
+        annotation = field_info.annotation
+        match [arg for arg in get_args(annotation) if arg is not NoneType]:
+            case [only] if NoneType in get_args(annotation):
+                annotation = only
+        type_name = _BUILTIN_TYPES.get(annotation, "Any")
         if field_info.is_required():
             route_params.append(f"{name}: {type_name}")
         else:
@@ -54,7 +68,7 @@ def generate_func_code(model_fields: dict[str, FieldInfo]) -> str:
     param_str = ", ".join(route_params)
     return f"""
 async def dynamic_handler({param_str}) -> dict[str, Any]:
-    kwargs = {{{", ".join(f'"{name}": {name}' for name in model_fields)}}}
+    kwargs = {{{", ".join(kwargs)}}}
     return await route_handler(**kwargs)
 """
 

@@ -27,8 +27,6 @@ into `__all__`; `tests/test_lazy_imports.py` checks they agree and that every na
     (TypedDicts: `OpenAIFunctionTool`, `Property`, ...), `schema_generators.py`
     (`create_schemas_from_callables/_module/_class`, `create_constructor_schema`),
     `executable.py` (`ExecutableFunction` / `create_executable`: run sync/async/generator functions uniformly).
-- `schema_to_type/`: JSON Schema -> Python types. `main_impl.py` (`json_schema_to_pydantic_class`, executes
-  oxmodel's code; objects only), `simple_impl.py` (`json_schema_to_base_model`, lightweight).
 - `schemadef/schemadef.py`: declarative model definitions (`SchemaField`, `InlineSchemaDef`,
   `ImportedSchemaDef`), `get_schema()` builds a model via `pydantic.create_model`.
 - `convert.py`: `get_function_model` / `get_ctor_basemodel` (callables/classes -> `Schema` subclasses).
@@ -58,7 +56,7 @@ into `__all__`; `tests/test_lazy_imports.py` checks they agree and that every na
 | Base model behavior, YAML dump/load | `src/schemez/schema.py` |
 | Function -> OpenAI/JSON schema | `src/schemez/functionschema/functionschema.py`, `functionschema/helpers.py` |
 | Python type -> JSON schema mapping | `src/schemez/functionschema/helpers.py` |
-| JSON Schema -> pydantic model | `src/schemez/schema_to_type/` |
+| JSON Schema -> pydantic model | `Schema.from_json_schema` (`oxmodel.load`) |
 | YAML-defined models | `src/schemez/schemadef/schemadef.py` |
 | Model -> markdown | `src/schemez/markdown.py` |
 | Tool client/server code generation | `src/schemez/code_generation/`, `src/schemez/tool_executor/` |
@@ -102,7 +100,7 @@ a core subset), plus 3.16 and free-threaded 3.14t, both allowed to fail; coverag
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| JSON Schema | https://json-schema.org/draft/2020-12 | draft 2020-12 (`$schema` written by `schema_to_type/*_impl.py`) | `src/schemez/jsonschema_utils.py`, `src/schemez/schema_to_type/`, `src/schemez/schemadef/` | https://json-schema.org/specification |
+| JSON Schema | https://json-schema.org/draft/2020-12 | draft 2020-12 | `src/schemez/jsonschema_utils.py`, `src/schemez/schemadef/` | https://json-schema.org/specification |
 | OpenAI function calling (tool schema) | https://platform.openai.com/docs/guides/function-calling | unpinned (tracks latest) | `src/schemez/functionschema/` (`model_dump_openai`, `OpenAIFunctionTool`) | same URL |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | unpinned (OpenAPI 3.x; 3.0 `nullable` handled in `jsonschema_utils.py`) | `src/schemez/openapi/` | same URL |
 
@@ -112,7 +110,7 @@ a core subset), plus 3.16 and free-threaded 3.14t, both allowed to fail; coverag
   files (`.github/workflows/*`, `.pre-commit-config.yaml`, `duties.py`, most of `pyproject.toml`).
   Add dependencies below the `# Only add below (Copier)` markers.
 - Extras: `ai` (agentpool, anyenv, httpx2, pydantic-ai; needed for `Schema.from_llm`, `create_schema(mode="openai")`,
-  `schemez.openapi`), `codegen` (oxmodel; `json_schema_to_pydantic_class`, `*_to_code`),
+  `schemez.openapi`), `codegen` (oxmodel; `Schema.from_json_schema`, `*_to_code`),
   `yaml` (yamling; `Schema.from_yaml`/`model_dump_yaml`), `markdown` (minijinja), `storage` (aiosqlite),
   `tool_execution` (fastapi, uvicorn). `ai` pulls in agentpool, which itself depends on schemez.
 - Pre-commit hooks run ruff, tombi and ty on every commit; the full pytest suite runs in the pre-push

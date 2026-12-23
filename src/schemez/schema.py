@@ -254,9 +254,9 @@ class Schema(BaseModel):
         Returns:
             A new schema model class based on the JSON schema
         """
-        from schemez.schema_to_type import json_schema_to_pydantic_class
+        import oxmodel
 
-        return json_schema_to_pydantic_class(json_schema, base_class=cls)
+        return oxmodel.load(json_schema, base_class=cls)
 
     @classmethod
     async def from_llm(

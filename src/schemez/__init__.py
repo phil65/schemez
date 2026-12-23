@@ -47,10 +47,8 @@ if TYPE_CHECKING:
         Property,
     )
     from schemez.code_generation import (
-        SplitTypeAliasesResult,
         ToolCodeGenerator,
         ToolsetCodeGenerator,
-        split_scalar_type_aliases,
     )
     from schemez.helpers import models_to_markdown_docs, openapi_to_code, jsonschema_to_code
 
@@ -83,10 +81,8 @@ if not TYPE_CHECKING:
                 "Property",
             ),
             "schemez.code_generation": (
-                "SplitTypeAliasesResult",
                 "ToolCodeGenerator",
                 "ToolsetCodeGenerator",
-                "split_scalar_type_aliases",
             ),
             "schemez.helpers": ("models_to_markdown_docs", "openapi_to_code", "jsonschema_to_code"),
         },
@@ -112,7 +108,6 @@ __all__ = [
     "Schema",
     "SchemaDef",
     "SchemaField",
-    "SplitTypeAliasesResult",
     "TOMLCode",
     "ToolCodeGenerator",
     "ToolsetCodeGenerator",
@@ -127,5 +122,4 @@ __all__ = [
     "jsonschema_to_code",
     "models_to_markdown_docs",
     "openapi_to_code",
-    "split_scalar_type_aliases",
 ]
