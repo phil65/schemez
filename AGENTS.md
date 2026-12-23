@@ -28,8 +28,7 @@ into `__all__`; `tests/test_lazy_imports.py` checks they agree and that every na
     (`create_schemas_from_callables/_module/_class`, `create_constructor_schema`),
     `executable.py` (`ExecutableFunction` / `create_executable`: run sync/async/generator functions uniformly).
 - `schema_to_type/`: JSON Schema -> Python types. `main_impl.py` (`json_schema_to_pydantic_class`, executes
-  oxmodel's code; objects only), `simple_impl.py` (`json_schema_to_base_model`, lightweight),
-  `marvin_impl.py` (`jsonschema_to_type`, dataclass-based).
+  oxmodel's code; objects only), `simple_impl.py` (`json_schema_to_base_model`, lightweight).
 - `schemadef/schemadef.py`: declarative model definitions (`SchemaField`, `InlineSchemaDef`,
   `ImportedSchemaDef`), `get_schema()` builds a model via `pydantic.create_model`.
 - `convert.py`: `get_function_model` / `get_ctor_basemodel` (callables/classes -> `Schema` subclasses).
