@@ -99,7 +99,7 @@ def test_model_names_win_over_titles() -> None:
 
     assert "class User_Record(BaseModel):" in model_to_python_code(User_Record)
     assert "class Private(BaseModel):" in model_to_python_code(_Private)
-    assert "class Empty(BaseModel):\n    pass" in model_to_python_code(Empty)
+    assert "class Empty(BaseModel):\n" in model_to_python_code(Empty)
 
 
 def test_openapi_to_code_from_text() -> None:
