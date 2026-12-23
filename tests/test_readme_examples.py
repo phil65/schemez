@@ -39,7 +39,7 @@ def expected_prints(code: str) -> list[str]:
 
 def test_readme_examples_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Every README block runs and prints what its comments claim."""
-    pytest.importorskip("datamodel_code_generator")
+    pytest.importorskip("oxmodel")
     pytest.importorskip("yaml")
     assert BLOCKS
     monkeypatch.chdir(tmp_path)

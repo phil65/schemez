@@ -154,8 +154,9 @@ that don't care about key order, use a plain `BaseModel`.
 ### JSON Schema and OpenAPI to code
 
 `jsonschema_to_code()` and `openapi_to_code()` generate Pydantic model source code (via
-datamodel-code-generator); `openapi_to_code()` takes a URL, a file path or the spec text. `SchemaDef` (`InlineSchemaDef`, `ImportedSchemaDef`) lets you declare
-models in YAML/JSON config and build them with `get_schema()`.
+[oxmodel](https://github.com/phil65/oxmodel)): objects become classes, everything else a `type` alias.
+`openapi_to_code()` takes a URL, a file path or the spec text. `SchemaDef` (`InlineSchemaDef`,
+`ImportedSchemaDef`) lets you declare models in YAML/JSON config and build them with `get_schema()`.
 
 ### Tool code generation
 

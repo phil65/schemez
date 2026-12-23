@@ -1,15 +1,19 @@
-"""Code generation helpers in ``schemez.helpers`` (datamodel-code-generator)."""
+"""Code generation helpers in ``schemez.helpers`` (oxmodel)."""
 
+import io
 import json
 from typing import TYPE_CHECKING, Any
-from urllib.parse import ParseResult
-import warnings
 
 import pytest
 
-from schemez import jsonschema_to_code, openapi_to_code
-from schemez.helpers import json_schema_to_pydantic_code
-from schemez.schema_to_type import json_schema_to_pydantic_class
+
+pytest.importorskip("oxmodel")
+
+from pydantic import BaseModel
+
+from schemez import helpers, jsonschema_to_code, openapi_to_code
+from schemez.functionschema import FunctionSchema
+from schemez.helpers import model_to_python_code, to_class_name
 
 
 if TYPE_CHECKING:
@@ -36,72 +40,66 @@ SCHEMA: dict[str, Any] = {
 }
 
 
+def test_jsonschema_to_code() -> None:
+    code = jsonschema_to_code(SCHEMA)
+    assert "class Person(BaseModel):\n    name: str\n    age: int | None = None" in code
+    assert jsonschema_to_code(json.dumps(SCHEMA)) == code
+    assert "class User(Schema):" in jsonschema_to_code(SCHEMA, "User", base_class="schemez.Schema")
+    assert "type Names = list[str]" in jsonschema_to_code(
+        {"type": "array", "items": {"type": "string"}}, "Names"
+    )
+
+
+def test_invalid_class_name() -> None:
+    with pytest.raises(ValueError, match="invalid class name"):
+        jsonschema_to_code(SCHEMA, "no-name")
+
+
+def test_recursive_model_to_code() -> None:
+    """The schema of a recursive model is only a `$ref`: no second class for it."""
+
+    class Node(BaseModel):
+        child: Node | None = None
+
+    code = model_to_python_code(Node)
+    assert code.count("class ") == 1
+    assert "class Node(BaseModel):\n    child: Node | None = None" in code
+
+
 @pytest.mark.parametrize(
-    "generate",
+    ("name", "expected"),
     [
-        lambda: json_schema_to_pydantic_code(SCHEMA, class_name="Person"),
-        lambda: jsonschema_to_code(json.dumps(SCHEMA), class_name="Person"),
-        lambda: openapi_to_code(SPEC),
+        ("get_weather", "GetWeather"),
+        ("resolve-library-id", "ResolveLibraryId"),
+        ("getUserInfo", "GetUserInfo"),
+        ("_2fa", "Tool2fa"),
+        ("天气", "Tool天气"),
     ],
 )
-def test_codegen_emits_no_deprecation_warning(generate: Any) -> None:
-    """The formatter is chosen explicitly (datamodel-codegen warns about its default)."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", FutureWarning)
-        code = generate()
-    assert "class " in code
+def test_class_names_of_tools(name: str, expected: str) -> None:
+    assert to_class_name(name) == expected
+    schema = FunctionSchema(name=name, parameters=SCHEMA, returns=SCHEMA)  # ty: ignore[invalid-argument-type]
+    assert f"class {expected}Params(BaseModel):" in schema.to_parameter_model_code()
+    assert f"class {expected}Response(BaseModel):" in schema.to_return_model_code()
 
 
 def test_openapi_to_code_from_text() -> None:
-    code = openapi_to_code(SPEC)
-    assert "class Pet(BaseModel):" in code
+    assert "class Pet(BaseModel):" in openapi_to_code(SPEC)
 
 
 def test_openapi_to_code_from_file_path(tmp_path: Path) -> None:
-    """A file path is read, not parsed as the spec text itself (was InvalidFileFormatError)."""
     path = tmp_path / "api.yaml"
     path.write_text(SPEC)
     assert "class Pet(BaseModel):" in openapi_to_code(str(path))
 
 
-def test_openapi_to_code_passes_urls_as_urls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A URL goes to the parser as a URL (it fetches it), not as spec text."""
-    from datamodel_code_generator.parser import openapi
+def test_openapi_to_code_fetches_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
 
-    seen: list[object] = []
+    def urlopen(url: str, timeout: float) -> io.BytesIO:
+        urls.append(url)
+        return io.BytesIO(SPEC.encode())
 
-    class FakeParser:
-        def __init__(self, *, source: object, **kwargs: object) -> None:
-            seen.append(source)
-
-        def parse(self) -> str:
-            return "code"
-
-    monkeypatch.setattr(openapi, "OpenAPIParser", FakeParser)
-    assert openapi_to_code("https://example.com/openapi.yaml") == "code"
-    assert isinstance(seen[0], ParseResult)
-    assert seen[0].geturl() == "https://example.com/openapi.yaml"
-
-
-@pytest.mark.parametrize(
-    "generate",
-    [
-        lambda: jsonschema_to_code(json.dumps(SCHEMA), class_name="Person"),
-        lambda: openapi_to_code(SPEC),
-        lambda: json_schema_to_pydantic_class(SCHEMA, class_name="Person"),
-    ],
-)
-def test_codegen_targets_python_314(generate: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Generated code targets the oldest Python schemez supports (3.14)."""
-    from datamodel_code_generator import PythonVersion, model
-
-    targets: list[object] = []
-    original = model.get_data_model_types
-
-    def record(*args: Any, **kwargs: Any) -> Any:
-        targets.append(kwargs.get("target_python_version"))
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(model, "get_data_model_types", record)
-    generate()
-    assert targets == [PythonVersion.PY_314]
+    monkeypatch.setattr(helpers, "urlopen", urlopen)
+    assert "class Pet(BaseModel):" in openapi_to_code("https://example.com/openapi.yaml")
+    assert urls == ["https://example.com/openapi.yaml"]

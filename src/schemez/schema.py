@@ -20,8 +20,6 @@ if TYPE_CHECKING:
     from pydantic_ai import UserContent
     from upath.types import JoinablePathLike
 
-    from schemez.helpers import PythonVersionStr
-
 
 SourceType = Literal["pdf", "image"]
 
@@ -258,9 +256,7 @@ class Schema(BaseModel):
         """
         from schemez.schema_to_type import json_schema_to_pydantic_class
 
-        return json_schema_to_pydantic_class(
-            json_schema, class_name="GeneratedSchema", base_class=cls
-        )
+        return json_schema_to_pydantic_class(json_schema, base_class=cls)
 
     @classmethod
     async def from_llm(
@@ -384,25 +380,18 @@ class Schema(BaseModel):
         cls,
         *,
         class_name: str | None = None,
-        target_python_version: PythonVersionStr | None = None,
         model_type: str = "pydantic.BaseModel",
     ) -> str:
         """Convert this model to Python code asynchronously.
 
         Args:
             class_name: Optional custom class name for the generated code
-            target_python_version: Target Python version for code generation
             model_type: Type of model to generate
 
         Returns:
             Generated Python code as string
         """
-        return model_to_python_code(
-            cls,
-            class_name=class_name,
-            target_python_version=target_python_version,
-            model_type=model_type,
-        )
+        return model_to_python_code(cls, class_name=class_name, model_type=model_type)
 
     @classmethod
     def generate_test_data(

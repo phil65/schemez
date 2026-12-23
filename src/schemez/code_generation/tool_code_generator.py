@@ -12,7 +12,7 @@ from schemez.code_generation.route_helpers import (
     generate_func_code,
 )
 from schemez.functionschema import FunctionSchema
-from schemez.helpers import get_object_name
+from schemez.helpers import get_object_name, to_class_name
 
 
 if TYPE_CHECKING:
@@ -111,12 +111,12 @@ class ToolCodeGenerator:
         return "\n".join(parts)
 
     def generate_return_model(self) -> str | None:
-        """Generate Pydantic model code for the tool's return type."""
+        """Generate Pydantic code (a class or a `type` alias) for the tool's return type."""
         try:
             if self.schema.returns.get("type") not in {"object", "array"}:
                 return None
 
-            class_name = f"{self.python_name.title()}Response"
+            class_name = f"{to_class_name(self.name)}Response"
             model_code = self.schema.to_return_model_code(class_name=class_name)
             return model_code.strip() or None
 
@@ -129,7 +129,7 @@ class ToolCodeGenerator:
             if not self.schema.parameters.get("properties"):
                 return None
 
-            class_name = f"{self.python_name.title()}Params"
+            class_name = f"{to_class_name(self.name)}Params"
             model_code = self.schema.to_parameter_model_code(class_name=class_name)
             return model_code.strip() or None
 

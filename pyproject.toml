@@ -68,7 +68,7 @@ schemez = "schemez.markdown:setup_jinjarope_filters"
 
 [project.optional-dependencies]
 ai = ["agentpool>=2.28.0", "anyenv>=4.0.0", "httpx2>=2.18.1", "pydantic-ai-slim>=2.80.0"]
-codegen = ["datamodel-code-generator[ruff]>=0.111.0"]
+codegen = ["oxmodel>=0.3.0"]
 markdown = ["minijinja>=3.1.0"]
 storage = ["aiosqlite>=0.22.1"]
 tool_execution = ["fastapi>=0.167.0", "uvicorn>=0.56.0"]

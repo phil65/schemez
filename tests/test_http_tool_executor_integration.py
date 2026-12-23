@@ -5,17 +5,11 @@ from pathlib import Path
 import tempfile
 from typing import TYPE_CHECKING, Any
 
-import pytest
-
 from schemez.tool_executor import HttpToolExecutor
 
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
-
-
-# Mark slow tests that call datamodel-codegen many times
-pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 
 async def test_end_to_end_workflow():
@@ -319,7 +313,7 @@ async def test_complex_schema_types():
 
 
 async def test_multiple_tools_performance():
-    """Test basic performance with a few tools (avoiding slow datamodel-codegen)."""
+    """Test basic performance with a few tools."""
     num_tools = 3  # Keep it small to avoid hanging
     schemas = []
 

@@ -9,7 +9,7 @@ import pytest
 from schemez import ToolsetCodeGenerator
 
 
-pytest.importorskip("datamodel_code_generator")
+pytest.importorskip("oxmodel")
 
 
 class Result(BaseModel):
@@ -136,3 +136,29 @@ def test_odd_tool_names_generate_valid_code(
     ast.parse(source)
     if output_type == "implementation":  # the wire name is still used for the call
         assert "resolve-library-id" in source
+
+
+def test_models_of_several_tools_in_one_module(odd_names: ToolsetCodeGenerator) -> None:
+    """Every tool has its own input model, and the models are usable."""
+    namespace: dict = {}
+    exec(odd_names.generate_code(args_format="model"), namespace)
+    names = [n for n in namespace if n.endswith("Input")]
+    assert names == [
+        "ResolveLibraryIdInput",
+        "ImportInput",
+        "Tool2faInput",
+        "GetXInput",
+        "GetX2Input",
+    ]
+
+
+def test_execution_namespace_has_the_return_models() -> None:
+    def other() -> Result:
+        """Another tool with a model as result."""
+        return Result(total=0)
+
+    namespace = ToolsetCodeGenerator.from_callables([
+        add_numbers,
+        other,
+    ]).generate_execution_namespace()
+    assert {"AddNumbersResponse", "OtherResponse"} <= namespace.keys()

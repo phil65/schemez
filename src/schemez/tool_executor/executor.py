@@ -11,7 +11,7 @@ from upath import UPath
 
 from schemez import log
 from schemez.functionschema import FunctionSchema
-from schemez.tool_executor.helpers import clean_generated_code, generate_input_model
+from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name
 
 
 if TYPE_CHECKING:
@@ -77,26 +77,22 @@ class HttpToolExecutor:
 
             for schema_dict in schemas:
                 function_schema = FunctionSchema.from_dict(schema_dict)
-                name = "".join(word.title() for word in function_schema.name.split("_"))
-                input_class_name = f"{name}Input"
+                input_class_name = f"{to_class_name(function_schema.name)}Input"
                 self._tool_mappings[function_schema.name] = input_class_name
 
         return self._tool_mappings
 
-    async def _generate_http_wrapper(
-        self, schema_dict: dict[str, Any], input_class_name: str
-    ) -> str:
-        """Generate HTTP wrapper function."""
-        name = schema_dict["name"]
-        description = schema_dict.get("description", "")
+    def _generate_http_wrapper(self, schema: FunctionSchema, input_class_name: str | None) -> str:
+        """Generate HTTP wrapper function (without `input` for a tool without parameters)."""
+        name = schema.name
+        params = f"input: {input_class_name}" if input_class_name else ""
+        payload = "input.model_dump()" if input_class_name else "{}"
+        args_doc = "\n    Args:\n        input: Function parameters\n" if input_class_name else ""
 
         return f'''
-async def {name}(input: {input_class_name}) -> str:
-    """{description}
-
-    Args:
-        input: Function parameters
-
+async def {name}({params}) -> str:
+    """{schema.description or ""}
+{args_doc}
     Returns:
         String response from the tool server
     """
@@ -104,7 +100,7 @@ async def {name}(input: {input_class_name}) -> str:
     async with httpx2.AsyncClient() as client:
         response = await client.post(
             "{self.base_url}/tools/{name}",
-            json=input.model_dump(),
+            json={payload},
             timeout=30.0
         )
         response.raise_for_status()
@@ -120,41 +116,22 @@ async def {name}(input: {input_class_name}) -> str:
         logger.info("Starting tools code generation")
 
         schemas = await self._load_schemas()
-        code_parts: list[str] = []
-        await self._get_tool_mappings()
-
-        # Module header
-        header = '''"""Generated HTTP wrapper tools."""
-
-from __future__ import annotations
-
-from pydantic import BaseModel, Field
-from typing import Literal, List, Any
-from datetime import datetime
-
-'''
-        code_parts.append(header)
+        tool_mappings = await self._get_tool_mappings()
+        code_parts = ['"""Generated HTTP wrapper tools."""\n']
 
         # Generate models and wrappers for each tool
         all_exports = []
         for schema_dict in schemas:
             function_schema = FunctionSchema.from_dict(schema_dict)
 
-            schema_data = {
-                "name": function_schema.name,
-                "description": function_schema.description,
-                "parameters": function_schema.parameters,
-            }
-
-            # Generate input model (strip future imports from generated code)
-            input_code, input_class_name = await generate_input_model(schema_data)
-            # Remove future imports and datamodel-codegen header from individual models
-            cleaned_input_code = clean_generated_code(input_code)
-            code_parts.append(cleaned_input_code)
-            wrapper_code = await self._generate_http_wrapper(schema_data, input_class_name)
-            code_parts.append(wrapper_code)
-
-            all_exports.extend([input_class_name, function_schema.name])
+            input_class_name = None
+            if function_schema.parameters.get("properties"):
+                input_class_name = tool_mappings[function_schema.name]
+                code = jsonschema_to_code(function_schema.parameters, input_class_name)
+                code_parts.append(strip_module_header(code) + "\n")
+                all_exports.append(input_class_name)
+            code_parts.append(self._generate_http_wrapper(function_schema, input_class_name))
+            all_exports.append(function_schema.name)
 
         # Add exports
         code_parts.append(f"\n__all__ = {all_exports}\n")
@@ -209,13 +186,7 @@ from datetime import datetime
         logger.info("Starting tool functions generation")
         tools_code = await self.generate_tools_code()
         logger.debug("Generated %s characters of code", len(tools_code))
-        namespace: dict[str, Any] = {
-            "BaseModel": BaseModel,
-            "Field": BaseModel.model_fields_set,
-            "Literal": Any,
-            "List": list,
-            "datetime": __import__("datetime").datetime,
-        }
+        namespace: dict[str, Any] = {}
         logger.debug("Executing generated tools code...")
         exec_start = time.time()
         exec(tools_code, namespace)

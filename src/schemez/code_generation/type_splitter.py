@@ -1,6 +1,6 @@
 """AST-based splitter that extracts pure scalar/Literal type aliases from generated modules.
 
-Large schema-generated modules (e.g. from ``datamodel-codegen``) often mix lightweight
+Large schema-generated modules (e.g. from ``oxmodel``) often mix lightweight
 ``Literal`` / scalar ``type`` aliases with hundreds of Pydantic ``BaseModel`` classes.
 Splitting those aliases into a sibling leaf module allows downstream config packages to
 import them (especially with PEP 810 ``__lazy_modules__``) without paying the import cost
@@ -394,7 +394,7 @@ def split_scalar_type_aliases(
     Each extracted alias keeps any immediately following docstring.
 
     Args:
-        source: Source code of the module to split (e.g. ``datamodel-codegen`` output).
+        source: Source code of the module to split (e.g. ``oxmodel`` output).
         types_module: Dotted import path of the generated leaf module used in the
             rewritten import statement (e.g. ``"codexed.models.v2_types"``).
         header: Optional module header/docstring for the generated types module.

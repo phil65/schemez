@@ -1,148 +1,57 @@
-"""Helpers for BaseModels."""
+"""Pydantic models from JSON schemas, at runtime."""
 
-from typing import Any, overload
+from typing import Any, TypeAliasType
 
 from pydantic import BaseModel
+from pydantic_core import to_json
 
 
-@overload
-def json_schema_to_pydantic_class[TBaseModel: BaseModel](
+_BASE_IMPORT = "from schemez_generated import SchemezBase\n"
+
+
+def json_schema_to_pydantic_class[TBaseModel: BaseModel = BaseModel](
     json_schema: str | dict[str, Any],
-    class_name: str = "DynamicModel",
+    class_name: str | None = None,
     *,
-    base_class: type[TBaseModel],
-) -> type[TBaseModel]: ...
-
-
-@overload
-def json_schema_to_pydantic_class(
-    json_schema: str | dict[str, Any],
-    class_name: str = "DynamicModel",
-    *,
-    base_class: str = "pydantic.BaseModel",
-) -> type[BaseModel]: ...
-
-
-def json_schema_to_pydantic_class(
-    json_schema: str | dict[str, Any],
-    class_name: str = "DynamicModel",
-    *,
-    base_class: type[BaseModel] | str = "pydantic.BaseModel",
-) -> type[BaseModel]:
+    base_class: type[TBaseModel] = BaseModel,  # ty: ignore[invalid-parameter-default]
+) -> type[TBaseModel]:
     """Create a Pydantic v2 model class from a JSON schema.
 
     Args:
-        json_schema: The JSON schema to create a model from
-        class_name: Name for the generated class
-        base_class: Base class for the generated model
+        json_schema: The JSON schema to create a model from: an object with properties
+        class_name: Name for the generated class: a capitalized identifier (default: from
+            the title of the schema)
+        base_class: Base class for the generated models
 
     Returns:
         A new Pydantic v2 model class based on the JSON schema
+
+    Raises:
+        ValueError: If the schema isn't valid or doesn't describe a class (an array, a
+            union, an object without properties, ...)
     """
-    from schemez.helpers import json_schema_to_pydantic_code
+    import oxmodel
 
-    # Generate code and create class dynamically
-    if isinstance(base_class, str):
-        base_class_str = base_class
-        namespace: dict[str, Any] = {}
-        original_base_class = None
-    else:
-        # For class objects, use simple name and add to namespace
-        base_class_str = base_class.__name__
-        namespace = {base_class.__name__: base_class}
-        original_base_class = base_class
-
-    code = json_schema_to_pydantic_code(
-        json_schema,
-        class_name=class_name,
-        target_python_version="3.14",
-        base_class=base_class_str,
+    source = json_schema if isinstance(json_schema, str) else to_json(json_schema)
+    generated = oxmodel.generate(
+        source, class_name=class_name, base_class="schemez_generated.SchemezBase"
     )
+    # The base class may not be importable (local to a function): pass it in instead.
+    code = generated.code.replace(_BASE_IMPORT, "")
+    namespace: dict[str, Any] = {"__name__": "schemez_generated", "SchemezBase": base_class}
+    exec(code, namespace)
+    # Pydantic resolves annotations in the defining module, which exec'd code doesn't have.
+    for value in list(namespace.values()):
+        if isinstance(value, type) and value.__module__ == "schemez_generated":
+            value.model_rebuild(_types_namespace=namespace)
 
-    # Clean up generated code for custom base classes
-    if not isinstance(base_class, str):
-        # Remove import lines for custom base classes
-        lines = code.split("\n")
-        cleaned_lines = []
-        for line in lines:
-            if line.strip().startswith(f"import {base_class.__name__}"):
-                continue  # Skip the import line
-            cleaned_lines.append(line)
-        code = "\n".join(cleaned_lines)
-
-    # First attempt: try with original base class
-    try:
-        exec(code, namespace, namespace)
-    except TypeError as e:
-        # If it fails due to use_attribute_docstrings, try with modified base class
-        if "built-in class" in str(e) and original_base_class is not None:
-            # Check if base class has use_attribute_docstrings=True
-            config = original_base_class.model_config
-            if config and config.get("use_attribute_docstrings", False):
-                # Create a subclass that disables use_attribute_docstrings
-                from pydantic import ConfigDict
-
-                # Handle both dict and ConfigDict types
-                if isinstance(config, dict):
-                    config_copy = config.copy()
-                    config_copy["use_attribute_docstrings"] = False
-                    new_config = ConfigDict(**config_copy)
-                else:
-                    config_dict = config.__dict__.copy()
-                    config_dict["use_attribute_docstrings"] = False
-                    new_config = ConfigDict(**config_dict)
-
-                class FallbackBase(original_base_class):  # ty: ignore[unsupported-base]
-                    model_config = new_config
-
-                # Update namespace and code with fallback base
-                namespace[base_class_str] = FallbackBase
-                exec(code, namespace, namespace)
-            else:
-                raise
-        else:
-            raise
-
-    # The generated code has postponed annotations (`from __future__ import annotations`)
-    # naming its own imports (`conint`, `Literal`, nested models). Pydantic resolves them
-    # in the defining module, which exec'd code doesn't have: resolve them in `namespace`.
-    _rebuild_models(namespace)
-
-    # Find the generated model class by name
-    model = namespace.get(class_name)
-    if model and isinstance(model, type) and issubclass(model, BaseModel):
-        model.__module__ = __name__
+    model = namespace.get(generated.names.get("#", ""))
+    while isinstance(model, TypeAliasType):  # the schema is only a `$ref`
+        model = model.__value__
+    if isinstance(model, type) and issubclass(model, base_class):
         return model
-
-    # Fallback: find any BaseModel subclass
-    for v in namespace.values():
-        if isinstance(v, type) and issubclass(v, BaseModel) and v != BaseModel:
-            model = v
-            break
-
-    if not model:
-        msg = f"Could not find generated model class '{class_name}' in: {list(namespace.keys())}"
-        raise Exception(msg)  # noqa: TRY002
-
-    model.__module__ = __name__
-    return model
-
-
-def _rebuild_models(namespace: dict[str, Any]) -> None:
-    """Complete the models defined in `namespace`, resolving annotations there."""
-    models = [
-        v
-        for v in namespace.values()
-        if isinstance(v, type)
-        and issubclass(v, BaseModel)
-        and not v.__module__.startswith("pydantic")  # BaseModel, RootModel imports
-        and not v.__pydantic_complete__
-    ]
-    for model in models:  # dependencies first is not known: retry the incomplete ones
-        model.model_rebuild(_types_namespace=namespace, raise_errors=False)
-    for model in models:
-        if not model.__pydantic_complete__:
-            model.model_rebuild(_types_namespace=namespace)
+    msg = f"Not the schema of an object with properties, so there is no model class: {model}"
+    raise ValueError(msg)
 
 
 if __name__ == "__main__":

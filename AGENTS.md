@@ -27,15 +27,14 @@ into `__all__`; `tests/test_lazy_imports.py` checks they agree and that every na
     (TypedDicts: `OpenAIFunctionTool`, `Property`, ...), `schema_generators.py`
     (`create_schemas_from_callables/_module/_class`, `create_constructor_schema`),
     `executable.py` (`ExecutableFunction` / `create_executable`: run sync/async/generator functions uniformly).
-- `schema_to_type/`: JSON Schema -> Python types. `main_impl.py` (`json_schema_to_pydantic_class`, via
-  datamodel-code-generator), `simple_impl.py` (`json_schema_to_base_model`, lightweight),
+- `schema_to_type/`: JSON Schema -> Python types. `main_impl.py` (`json_schema_to_pydantic_class`, executes
+  oxmodel's code; objects only), `simple_impl.py` (`json_schema_to_base_model`, lightweight),
   `marvin_impl.py` (`jsonschema_to_type`, dataclass-based).
 - `schemadef/schemadef.py`: declarative model definitions (`SchemaField`, `InlineSchemaDef`,
   `ImportedSchemaDef`), `get_schema()` builds a model via `pydantic.create_model`.
 - `convert.py`: `get_function_model` / `get_ctor_basemodel` (callables/classes -> `Schema` subclasses).
-- `helpers.py`: codegen (`json_schema_to_pydantic_code`, `openapi_to_code`, `jsonschema_to_code`,
-  `model_to_python_code`), `import_callable`/`import_class`, `merge_models`, `iter_submodel(_type)s`,
-  `models_to_markdown_docs`.
+- `helpers.py`: codegen with oxmodel (`openapi_to_code`, `jsonschema_to_code`, `model_to_python_code`),
+  `import_callable`/`import_class`, `merge_models`, `iter_submodel(_type)s`, `models_to_markdown_docs`.
 - `introspection.py`: `get_signature` / `get_resolved_hints`: PEP 649-safe signature and type-hint reading
   for user callables (names imported only under `TYPE_CHECKING` degrade to `Any`, the rest resolves).
   Use these instead of `inspect.signature` / `get_type_hints` wherever user callables are read.
@@ -97,7 +96,7 @@ a core subset), plus 3.16 and free-threaded 3.14t, both allowed to fail; coverag
   creation defeats the checker; no blanket ignores. mypy is no longer used.
 - Google-style docstrings. Tests are plain pytest functions, async tests need no marker.
 - Optional dependencies are imported lazily inside functions (`yamling`, `agentpool`, `fastapi`,
-  `uvicorn`, `aiosqlite`, `datamodel_code_generator`, `minijinja`, `pydantic_ai`). `schemez.openapi`
+  `uvicorn`, `aiosqlite`, `oxmodel`, `minijinja`, `pydantic_ai`). `schemez.openapi`
   imports `httpx2`, `anyenv` and `yamling` at module level (`ai` extra).
 
 ## Specs
@@ -114,7 +113,7 @@ a core subset), plus 3.16 and free-threaded 3.14t, both allowed to fail; coverag
   files (`.github/workflows/*`, `.pre-commit-config.yaml`, `duties.py`, most of `pyproject.toml`).
   Add dependencies below the `# Only add below (Copier)` markers.
 - Extras: `ai` (agentpool, anyenv, httpx2, pydantic-ai; needed for `Schema.from_llm`, `create_schema(mode="openai")`,
-  `schemez.openapi`), `codegen` (datamodel-code-generator; `json_schema_to_pydantic_class`, `*_to_code`),
+  `schemez.openapi`), `codegen` (oxmodel; `json_schema_to_pydantic_class`, `*_to_code`),
   `yaml` (yamling; `Schema.from_yaml`/`model_dump_yaml`), `markdown` (minijinja), `storage` (aiosqlite),
   `tool_execution` (fastapi, uvicorn). `ai` pulls in agentpool, which itself depends on schemez.
 - Pre-commit hooks run ruff, tombi and ty on every commit; the full pytest suite runs in the pre-push
@@ -123,5 +122,5 @@ a core subset), plus 3.16 and free-threaded 3.14t, both allowed to fail; coverag
 - Docs are the mknodes default site: `README.md` is the index page, API pages are generated from
   docstrings; `docs/` is intentionally empty. `mknodes build` writes `mknodes.lock` (pinned external
   inputs): commit it.
-- Code generation via datamodel-code-generator uses its built-in formatter (`Formatter.BUILTIN`), not
-  black/isort.
+- oxmodel makes a class only of an object with properties, everything else is a `type` alias. Generated
+  modules start with a future import: `strip_module_header` before appending one to other code.

@@ -344,7 +344,7 @@ class ModelStore[T: BaseModel]:
         self._import_path = meta.get("import_path")
 
         # Reconstruct the model class
-        self._model_type = json_schema_to_pydantic_class(schema, class_name=model_name)  # ty: ignore[invalid-assignment]
+        self._model_type = json_schema_to_pydantic_class(schema)
         self._columns = self._build_column_definitions()
 
     async def __aenter__(self) -> Self:

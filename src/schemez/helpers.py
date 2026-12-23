@@ -4,84 +4,58 @@ import collections.abc
 import contextlib
 import importlib
 from pathlib import Path
+import re
 import types
 import typing
-from typing import TYPE_CHECKING, Any, Literal, assert_never, get_args, get_origin
-from urllib.parse import ParseResult, urlparse
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+from urllib.request import urlopen
 
 from pydantic import BaseModel
+from pydantic_core import to_json
 
-
-PythonVersionStr = Literal["3.12", "3.13", "3.14"]
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 
-def json_schema_to_pydantic_code(
-    schema: str | dict[str, Any],
+def jsonschema_to_code(
+    schema: str | collections.abc.Mapping[str, Any],
+    class_name: str | None = None,
     *,
-    class_name: str = "Model",
-    target_python_version: PythonVersionStr | None = None,
     base_class: str = "pydantic.BaseModel",
 ) -> str:
-    """Generate Pydantic model code from a JSON schema using datamodel-codegen.
+    """Generate Pydantic model code from a JSON schema.
+
+    An object with properties becomes a class, anything else (`{"type": "array"}`) a
+    `type` alias.
 
     Args:
-        schema: JSON schema as string or dict
-        class_name: Name for the generated class
-        target_python_version: Python version target (3.12, 3.13, 3.14; default 3.14)
-        base_class: Base class for generated model
+        schema: The schema, as JSON / YAML text or parsed
+        class_name: Name for the class or alias of the schema itself: a capitalized
+            identifier (default: from the title of the schema)
+        base_class: Dotted path of the class to derive the models from
 
     Returns:
-        Generated Python code string
+        A Python module
+
+    Raises:
+        ValueError: If the schema or the class name isn't valid
     """
-    from datamodel_code_generator import LiteralType, PythonVersion
-    from datamodel_code_generator.enums import DataModelType
-    from datamodel_code_generator.format import Formatter
-    from datamodel_code_generator.model import get_data_model_types
-    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
-    from pydantic_core import to_json
+    import oxmodel
 
-    source = to_json(schema).decode() if isinstance(schema, dict) else str(schema)
-    match target_python_version:
-        case "3.12":
-            py = PythonVersion.PY_312
-        case "3.13":
-            py = PythonVersion.PY_313
-        case "3.14" | None:
-            py = PythonVersion.PY_314
-        case _ as unreachable:
-            assert_never(unreachable)
+    source = schema if isinstance(schema, str) else to_json(dict(schema))
+    return oxmodel.generate(source, class_name=class_name, base_class=base_class).code
 
-    # Get model types
-    model_types = get_data_model_types(
-        DataModelType.PydanticV2BaseModel,
-        target_python_version=py,
-    )
 
-    # Create parser with standard configuration
-    parser = JsonSchemaParser(
-        source=source,
-        data_model_type=model_types.data_model,
-        data_model_root_type=model_types.root_model,
-        data_model_field_type=model_types.field_model,
-        data_type_manager_type=model_types.data_type_manager,
-        dump_resolve_reference_action=model_types.dump_resolve_reference_action,
-        class_name=class_name,
-        base_class=base_class,
-        use_union_operator=True,
-        use_schema_description=True,
-        use_standard_collections=True,  # Use list/dict instead of List/Dict
-        enum_field_as_literal=LiteralType.All,
-        # The built-in formatter (datamodel-codegen's future default): same output as
-        # black + isort, faster, and no deprecation warning.
-        formatters=[Formatter.BUILTIN],
-    )
+def strip_module_header(code: str) -> str:
+    """Generated code without header comment and future import, to append it to other code."""
+    return code.split("from __future__ import annotations\n", 1)[-1].strip()
 
-    result = parser.parse()
-    assert isinstance(result, str)
-    return result
+
+def to_class_name(name: str) -> str:
+    """A class name for a tool name (`resolve-library-id` -> `ResolveLibraryId`)."""
+    name = "".join(word[:1].upper() + word[1:] for word in re.split(r"[\W_]+", name))
+    return name if name[:1].isupper() else f"Tool{name}"
 
 
 def import_callable(path: str) -> Callable[..., Any]:
@@ -236,7 +210,6 @@ def model_to_python_code(
     model: type[BaseModel] | collections.abc.Mapping[str, Any],
     *,
     class_name: str | None = None,
-    target_python_version: PythonVersionStr | None = None,
     model_type: str = "pydantic.BaseModel",
 ) -> str:
     """Convert a BaseModel or schema dict to Python code.
@@ -244,111 +217,40 @@ def model_to_python_code(
     Args:
         model: The BaseModel class or schema mapping to convert (a dict, or a
             TypedDict like ``ToolParameters``)
-        class_name: Optional custom class name for the generated code
-        target_python_version: Target Python version for code generation.
-            Defaults to current system Python version.
-        model_type: Type of the generated model. Defaults to "pydantic.BaseModel".
+        class_name: Name for the generated class (default: from the title of the schema,
+            for a BaseModel its name)
+        model_type: Dotted path of the class to derive the models from
 
     Returns:
         Generated Python code as string
 
     Raises:
-        ValueError: If schema parsing fails
+        ValueError: If the schema or the class name isn't valid
     """
-    if isinstance(model, collections.abc.Mapping):
-        schema = dict(model)
-        name = class_name or "GeneratedModel"
-    else:
-        schema = model.model_json_schema()
-        name = class_name or model.__name__
-
-    return json_schema_to_pydantic_code(
-        schema,
-        class_name=name,
-        target_python_version=target_python_version,
-        base_class=model_type,
-    )
+    schema = model if isinstance(model, collections.abc.Mapping) else model.model_json_schema()
+    return jsonschema_to_code(schema, class_name, base_class=model_type)
 
 
-def _openapi_source(input_path: str) -> str | Path | ParseResult:
-    """What datamodel-codegen's parser takes: a URL, a file path or the spec text."""
-    if input_path.startswith(("http://", "https://")):
-        return urlparse(input_path)
-    if "\n" not in input_path:
-        path = Path(input_path)
-        with contextlib.suppress(OSError, ValueError):
-            if path.is_file():
-                return path
-    return input_path
-
-
-def openapi_to_code(input_path: str, class_name: str | None = None) -> str:
-    """Generate Pydantic model code from an OpenAPI specification.
+def openapi_to_code(input_path: str) -> str:
+    """Generate Pydantic model code for the component schemas of an OpenAPI specification.
 
     Args:
         input_path: URL or file path of the spec, or the spec text itself
-        class_name: Optional class name for the generated code
+
+    Raises:
+        ValueError: If the document isn't an OpenAPI spec with component schemas
     """
-    from datamodel_code_generator import LiteralType, PythonVersion
-    from datamodel_code_generator.enums import DataModelType
-    from datamodel_code_generator.format import Formatter
-    from datamodel_code_generator.model import get_data_model_types
-    from datamodel_code_generator.parser.openapi import OpenAPIParser
+    import oxmodel
 
-    data_model_types = get_data_model_types(
-        DataModelType.PydanticV2BaseModel,
-        target_python_version=PythonVersion.PY_314,
-    )
-    parser = OpenAPIParser(
-        source=_openapi_source(input_path),
-        data_model_type=data_model_types.data_model,
-        data_model_root_type=data_model_types.root_model,
-        data_model_field_type=data_model_types.field_model,
-        data_type_manager_type=data_model_types.data_type_manager,
-        dump_resolve_reference_action=data_model_types.dump_resolve_reference_action,
-        class_name=class_name,
-        use_union_operator=True,
-        use_schema_description=True,
-        enum_field_as_literal=LiteralType.All,
-        # The built-in formatter (datamodel-codegen's future default): same output as
-        # black + isort, faster, and no deprecation warning.
-        formatters=[Formatter.BUILTIN],
-    )
-    return str(parser.parse())
-
-
-def jsonschema_to_code(
-    schema_json: str,
-    class_name: str | None = None,
-    input_path: str | None = None,
-) -> str:
-    """Generate Pydantic model code from a JSON schema."""
-    from datamodel_code_generator import LiteralType, PythonVersion
-    from datamodel_code_generator.enums import DataModelType
-    from datamodel_code_generator.format import Formatter
-    from datamodel_code_generator.model import get_data_model_types
-    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
-
-    data_model_types = get_data_model_types(
-        DataModelType.PydanticV2BaseModel,
-        target_python_version=PythonVersion.PY_314,
-    )
-    parser = JsonSchemaParser(
-        source=schema_json,
-        data_model_type=data_model_types.data_model,
-        data_model_root_type=data_model_types.root_model,
-        data_model_field_type=data_model_types.field_model,
-        data_type_manager_type=data_model_types.data_type_manager,
-        dump_resolve_reference_action=data_model_types.dump_resolve_reference_action,
-        class_name=class_name or (input_path or "DefaultClass").split(".")[-1],
-        use_union_operator=True,
-        use_schema_description=True,
-        enum_field_as_literal=LiteralType.All,
-        # The built-in formatter (datamodel-codegen's future default): same output as
-        # black + isort, faster, and no deprecation warning.
-        formatters=[Formatter.BUILTIN],
-    )
-    return str(parser.parse())
+    source: str | bytes | Path = input_path
+    if input_path.startswith(("http://", "https://")):
+        with urlopen(input_path, timeout=30) as response:
+            source = response.read()
+    elif "\n" not in input_path:
+        with contextlib.suppress(OSError, ValueError):
+            if (path := Path(input_path)).is_file():
+                source = path
+    return oxmodel.generate(source).code
 
 
 def get_object_name(fn: Callable[..., Any] | types.ModuleType, fallback: str = "<unknown>") -> str:

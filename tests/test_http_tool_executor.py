@@ -303,3 +303,18 @@ async def test_tool_mappings_caching(weather_schema: dict[str, Any], mock_handle
 
     # Should be the same object (cached)
     assert mappings1 is mappings2
+
+
+async def test_tool_functions_and_their_models(mock_handler: MockToolHandler):
+    """The generated module runs: input models work, a tool without parameters has none."""
+    pytest.importorskip("oxmodel")
+    point = {"type": "object", "properties": {"x-pos": {"type": "integer"}}}
+    schemas: list[Any] = [
+        {"name": "move_to", "parameters": {"type": "object", "properties": {"p": point}}},
+        {"name": "ping", "parameters": {"type": "object", "properties": {}}},
+    ]
+    tools = await HttpToolExecutor(schemas, mock_handler).get_tool_functions()
+    assert tools.keys() == {"move_to", "ping"}
+    model = tools["move_to"].__globals__["MoveToInput"]
+    assert model.model_validate({"p": {"x-pos": 1}}).model_dump() == {"p": {"x-pos": 1}}
+    assert "input" not in tools["ping"].__annotations__

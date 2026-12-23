@@ -28,7 +28,7 @@ from schemez.functionschema.typedefs import (
     ToolParameters,
     clean_property,
 )
-from schemez.helpers import get_object_name, json_schema_to_pydantic_code
+from schemez.helpers import get_object_name, jsonschema_to_code, to_class_name
 from schemez.introspection import get_resolved_hints, get_signature
 
 
@@ -163,36 +163,28 @@ class FunctionSchema(pydantic.BaseModel):
         return pydantic_model_to_signature(model, param_type)
 
     def to_return_model_code(self, class_name: str | None = None) -> str:
-        """Generate Pydantic model code for return type using datamodel-codegen.
+        """Generate Pydantic code for the return type: a class, or a `type` alias.
 
         Args:
-            class_name: Name for the generated class (default: {name}Response)
+            class_name: Name for the class or alias (default: `GetUserResponse` for `get_user`)
 
         Returns:
             Generated Python code string
         """
-        name = class_name or f"{self.name.title()}Response"
-        return json_schema_to_pydantic_code(
-            self.returns,
-            class_name=name,
-            target_python_version="3.14",
-        )
+        name = class_name or f"{to_class_name(self.name)}Response"
+        return jsonschema_to_code(self.returns, name)
 
     def to_parameter_model_code(self, class_name: str | None = None) -> str:
-        """Generate Pydantic model code for parameters using datamodel-codegen.
+        """Generate Pydantic model code for the parameters.
 
         Args:
-            class_name: Name for the generated class (default: {name}Params)
+            class_name: Name for the generated class (default: `GetUserParams` for `get_user`)
 
         Returns:
             Generated Python code string
         """
-        name = class_name or f"{self.name.title()}Params"
-        return json_schema_to_pydantic_code(
-            dict(self.parameters),
-            class_name=name,
-            target_python_version="3.14",
-        )
+        name = class_name or f"{to_class_name(self.name)}Params"
+        return jsonschema_to_code(self.parameters, name)
 
     def get_annotations(self, return_type: Any = str) -> dict[str, type[Any]]:
         """Get a dictionary of parameter names to their Python types.

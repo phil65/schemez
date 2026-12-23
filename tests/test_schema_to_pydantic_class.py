@@ -1,4 +1,4 @@
-"""JSON Schema -> pydantic class via datamodel-codegen (``schema_to_type.main_impl``)."""
+"""JSON Schema -> pydantic class via oxmodel (``schema_to_type.main_impl``)."""
 
 from typing import Any
 
@@ -6,7 +6,7 @@ from pydantic import BaseModel, ValidationError
 import pytest
 
 
-pytest.importorskip("datamodel_code_generator")
+pytest.importorskip("oxmodel")
 
 from schemez import Schema
 from schemez.schema_to_type import json_schema_to_pydantic_class
@@ -76,3 +76,41 @@ def test_schema_from_json_schema_with_constraints() -> None:
         "name": "x",
         "age": 1,
     }
+
+
+def test_local_base_class_with_aliases() -> None:
+    """The base class needn't be importable; aliases are used in both directions."""
+
+    class Base(BaseModel):
+        def hello(self) -> str:
+            return "hello"
+
+    schema = {"type": "object", "properties": {"a-b": {"type": "integer"}}}
+    model = json_schema_to_pydantic_class(schema, class_name="Thing", base_class=Base)
+    instance = model.model_validate({"a-b": 1})
+    assert instance.hello() == "hello"
+    assert instance.model_dump() == {"a-b": 1}
+
+
+def test_schema_of_a_recursive_model() -> None:
+    class Node(BaseModel):
+        name: str
+        child: Node | None = None
+
+    for class_name in (None, "Node"):
+        model = json_schema_to_pydantic_class(Node.model_json_schema(), class_name)
+        data = {"name": "a", "child": {"name": "b", "child": None}}
+        assert model.model_validate(data).model_dump() == data
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array", "items": {"type": "string"}},
+        {"type": "string"},
+        {"type": "object", "additionalProperties": {"type": "integer"}},
+    ],
+)
+def test_schema_without_a_class(schema: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="no model class"):
+        json_schema_to_pydantic_class(schema, class_name="Thing")
