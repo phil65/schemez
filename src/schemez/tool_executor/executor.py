@@ -11,7 +11,7 @@ from upath import UPath
 
 from schemez import log
 from schemez.functionschema import FunctionSchema
-from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name
+from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name, unique_name
 
 
 if TYPE_CHECKING:
@@ -47,7 +47,7 @@ class HttpToolExecutor:
         self.base_url = base_url
 
         # Cached artifacts
-        self._tool_mappings: dict[str, str] | None = None
+        self._tool_mappings: dict[str, str | None] | None = None
         self._tools_code: str | None = None
         self._server_app: FastAPI | None = None
         self._tool_functions: dict[str, Callable[..., Any]] | None = None
@@ -69,15 +69,18 @@ class HttpToolExecutor:
 
         return loaded_schemas
 
-    async def _get_tool_mappings(self) -> dict[str, str]:
-        """Get tool name to input class mappings."""
+    async def _get_tool_mappings(self) -> dict[str, str | None]:
+        """Get tool name to input class mappings (None: a tool without parameters)."""
         if self._tool_mappings is None:
             self._tool_mappings = {}
             schemas = await self._load_schemas()
 
             for schema_dict in schemas:
                 function_schema = FunctionSchema.from_dict(schema_dict)
-                input_class_name = f"{to_class_name(function_schema.name)}Input"
+                input_class_name = None
+                if function_schema.parameters.get("properties"):
+                    name = f"{to_class_name(function_schema.name)}Input"
+                    input_class_name = unique_name(name, self._tool_mappings.values())
                 self._tool_mappings[function_schema.name] = input_class_name
 
         return self._tool_mappings
@@ -117,6 +120,7 @@ async def {name}({params}) -> str:
 
         schemas = await self._load_schemas()
         tool_mappings = await self._get_tool_mappings()
+        # No future import: executed code has no module where pydantic could look up strings.
         code_parts = ['"""Generated HTTP wrapper tools."""\n']
 
         # Generate models and wrappers for each tool
@@ -124,9 +128,7 @@ async def {name}({params}) -> str:
         for schema_dict in schemas:
             function_schema = FunctionSchema.from_dict(schema_dict)
 
-            input_class_name = None
-            if function_schema.parameters.get("properties"):
-                input_class_name = tool_mappings[function_schema.name]
+            if input_class_name := tool_mappings[function_schema.name]:
                 code = jsonschema_to_code(function_schema.parameters, input_class_name)
                 code_parts.append(strip_module_header(code) + "\n")
                 all_exports.append(input_class_name)

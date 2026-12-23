@@ -110,7 +110,7 @@ def odd_names() -> ToolsetCodeGenerator:
     """Tool names as MCP servers use them: dashes, keywords, digits, collisions."""
     from schemez import ToolCodeGenerator, create_schema
 
-    names = ["resolve-library-id", "import", "2fa", "get-x", "get_x"]
+    names = ["resolve-library-id", "import", "2fa", "get-x", "get_x", "getX", "area_m²"]
     return ToolsetCodeGenerator([
         ToolCodeGenerator(create_schema(find, name_override=n), find, name_override=n)
         for n in names
@@ -142,13 +142,15 @@ def test_models_of_several_tools_in_one_module(odd_names: ToolsetCodeGenerator) 
     """Every tool has its own input model, and the models are usable."""
     namespace: dict = {}
     exec(odd_names.generate_code(args_format="model"), namespace)
-    names = [n for n in namespace if n.endswith("Input")]
+    names = [n for n in namespace if "Input" in n]
     assert names == [
         "ResolveLibraryIdInput",
         "ImportInput",
         "Tool2faInput",
         "GetXInput",
         "GetX2Input",
+        "GetXInput_2",
+        "AreaMInput",
     ]
 
 
@@ -162,3 +164,16 @@ def test_execution_namespace_has_the_return_models() -> None:
         other,
     ]).generate_execution_namespace()
     assert {"AddNumbersResponse", "OtherResponse"} <= namespace.keys()
+
+
+def test_return_models_with_the_same_name() -> None:
+    from schemez import FunctionSchema
+
+    schemas = [
+        FunctionSchema(name=name, returns={"type": "object", "properties": {name: {}}})
+        for name in ("get_user", "getUser")
+    ]
+    namespace: dict = {}
+    exec(ToolsetCodeGenerator.from_schemas(schemas).generate_return_models(), namespace)
+    assert list(namespace["GetUserResponse"].model_fields) == ["get_user"]
+    assert list(namespace["GetUserResponse_2"].model_fields) == ["getUser"]

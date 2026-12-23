@@ -1,8 +1,6 @@
 """Meta-resource provider that exposes tools through Python execution."""
 
 from dataclasses import dataclass
-import keyword
-import re
 from typing import TYPE_CHECKING, Any
 
 from schemez import create_schema
@@ -12,7 +10,7 @@ from schemez.code_generation.route_helpers import (
     generate_func_code,
 )
 from schemez.functionschema import FunctionSchema
-from schemez.helpers import get_object_name, to_class_name
+from schemez.helpers import get_object_name, to_class_name, to_identifier
 
 
 if TYPE_CHECKING:
@@ -21,18 +19,6 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from schemez.functionschema import FunctionSchema, SchemaType
-
-
-def to_identifier(name: str) -> str:
-    """A Python identifier for a tool name (`resolve-library-id` -> `resolve_library_id`).
-
-    Characters not allowed in identifiers become `_`, a leading digit gets a `_` prefix
-    and keywords a `_` suffix (`import` -> `import_`).
-    """
-    ident = re.sub(r"\W", "_", name) or "_"
-    if ident[0].isdigit():
-        ident = f"_{ident}"
-    return f"{ident}_" if keyword.iskeyword(ident) else ident
 
 
 @dataclass
@@ -110,13 +96,17 @@ class ToolCodeGenerator:
             parts.extend(f"    {i.strip()}" for i in lines if i.strip())
         return "\n".join(parts)
 
-    def generate_return_model(self) -> str | None:
-        """Generate Pydantic code (a class or a `type` alias) for the tool's return type."""
+    def generate_return_model(self, class_name: str | None = None) -> str | None:
+        """Generate Pydantic code (a class or a `type` alias) for the tool's return type.
+
+        Args:
+            class_name: Name for the class or alias (default: `GetUserResponse` for `get_user`)
+        """
         try:
             if self.schema.returns.get("type") not in {"object", "array"}:
                 return None
 
-            class_name = f"{to_class_name(self.name)}Response"
+            class_name = class_name or f"{to_class_name(self.name)}Response"
             model_code = self.schema.to_return_model_code(class_name=class_name)
             return model_code.strip() or None
 

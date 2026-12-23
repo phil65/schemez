@@ -3,8 +3,9 @@
 import collections.abc
 import contextlib
 import importlib
+from itertools import count
+import keyword
 from pathlib import Path
-import re
 import types
 import typing
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
@@ -15,7 +16,7 @@ from pydantic_core import to_json
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Container, Iterator
 
 
 def jsonschema_to_code(
@@ -52,10 +53,31 @@ def strip_module_header(code: str) -> str:
     return code.split("from __future__ import annotations\n", 1)[-1].strip()
 
 
+def to_identifier(name: str) -> str:
+    """A Python identifier for a tool name (`resolve-library-id` -> `resolve_library_id`).
+
+    Characters not allowed in identifiers become `_`, a leading digit gets a `_` prefix
+    and keywords a `_` suffix (`import` -> `import_`).
+    """
+    ident = "".join(c if f"_{c}".isidentifier() else "_" for c in name) or "_"
+    if not ident.isidentifier():  # a leading digit
+        ident = f"_{ident}"
+    return f"{ident}_" if keyword.iskeyword(ident) else ident
+
+
 def to_class_name(name: str) -> str:
-    """A class name for a tool name (`resolve-library-id` -> `ResolveLibraryId`)."""
-    name = "".join(word[:1].upper() + word[1:] for word in re.split(r"[\W_]+", name))
+    """A class name for a tool or model name (`resolve-library-id` -> `ResolveLibraryId`)."""
+    if name.isidentifier() and name[0].isupper():
+        return name
+    name = "".join(word[:1].upper() + word[1:] for word in to_identifier(name).split("_"))
     return name if name[:1].isupper() else f"Tool{name}"
+
+
+def unique_name(name: str, taken: Container[str]) -> str:
+    """The name, with a number if it is taken (`get_x` -> `get_x_2`)."""
+    if name not in taken:
+        return name
+    return next(new for i in count(2) if (new := f"{name}_{i}") not in taken)
 
 
 def import_callable(path: str) -> Callable[..., Any]:
@@ -217,8 +239,8 @@ def model_to_python_code(
     Args:
         model: The BaseModel class or schema mapping to convert (a dict, or a
             TypedDict like ``ToolParameters``)
-        class_name: Name for the generated class (default: from the title of the schema,
-            for a BaseModel its name)
+        class_name: Name for the generated class (default: the name of the BaseModel, or
+            from the title of the schema)
         model_type: Dotted path of the class to derive the models from
 
     Returns:
@@ -227,7 +249,11 @@ def model_to_python_code(
     Raises:
         ValueError: If the schema or the class name isn't valid
     """
-    schema = model if isinstance(model, collections.abc.Mapping) else model.model_json_schema()
+    if isinstance(model, collections.abc.Mapping):
+        schema = model
+    else:
+        schema = model.model_json_schema()
+        class_name = class_name or to_class_name(model.__name__)
     return jsonschema_to_code(schema, class_name, base_class=model_type)
 
 

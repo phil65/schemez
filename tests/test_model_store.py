@@ -2,7 +2,7 @@
 
 from datetime import date, datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 import pytest
 
 from schemez.storage import ModelStore
@@ -328,3 +328,19 @@ async def test_failed_enter_closes_connection(monkeypatch):
     with pytest.raises(RuntimeError, match="schema store failed"):
         await store.__aenter__()
     assert store._connection is None
+
+
+async def test_reopened_model_keeps_its_name(tmp_path):
+    """The name of the model is stored, its title may be another one."""
+    pytest.importorskip("oxmodel")
+
+    class UserRecord(BaseModel):
+        model_config = ConfigDict(title="User schema v2")
+        name: str
+
+    path = tmp_path / "users.db"
+    async with ModelStore(UserRecord, path) as store:
+        await store.insert(UserRecord(name="Alice"))
+    async with await ModelStore.open(path) as store:
+        assert store._model_type.__name__ == "UserRecord"
+        assert [u.model_dump() for u in await store.all()] == [{"name": "Alice"}]

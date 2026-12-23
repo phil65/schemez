@@ -2,18 +2,17 @@
 
 import contextlib
 from dataclasses import dataclass
-from itertools import count
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
 from schemez import log
 from schemez.code_generation.namespace_callable import NamespaceCallable
 from schemez.code_generation.tool_code_generator import ToolCodeGenerator
-from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name
+from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name, unique_name
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Sequence
+    from collections.abc import Callable, Sequence
 
     from fastapi import FastAPI
 
@@ -59,13 +58,6 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 '''
-
-
-def _unique(name: str, taken: Container[str]) -> str:
-    """The name, with a number if it is taken."""
-    if name not in taken:
-        return name
-    return next(new for i in count(2) if (new := f"{name}_{i}") not in taken)
 
 
 @dataclass
@@ -187,7 +179,7 @@ class ToolsetCodeGenerator:
         """
         names: list[str] = []
         for generator in self.generators:
-            names.append(_unique(generator.python_name, names))
+            names.append(unique_name(generator.python_name, names))
         return names
 
     def generate_tool_description(self) -> str:
@@ -219,8 +211,12 @@ class ToolsetCodeGenerator:
 
     def generate_return_models(self) -> str:
         """Generate Pydantic models for tool return types."""
-        models = [c for g in self.generators if (c := g.generate_return_model())]
-        return "\n\n\n".join(strip_module_header(code) for code in models)
+        models: dict[str, str] = {}
+        for generator in self.generators:
+            name = unique_name(f"{to_class_name(generator.name)}Response", models)
+            if code := generator.generate_return_model(name):
+                models[name] = strip_module_header(code)
+        return "\n\n\n".join(models.values())
 
     def get_fastmcp_client_code(self, server_configs: dict[str, str]) -> str:
         """Generate FastMCP client code with connection management.
@@ -314,7 +310,7 @@ async def close_all_mcp_connections():
             try:
                 params = generator.schema.parameters
                 if params.get("properties"):
-                    input_class_name = _unique(f"{to_class_name(fn_name)}Input", class_names)
+                    input_class_name = unique_name(f"{to_class_name(fn_name)}Input", class_names)
                     code = jsonschema_to_code(params, input_class_name)
                     models_parts.append(strip_module_header(code))
                     class_names.append(input_class_name)

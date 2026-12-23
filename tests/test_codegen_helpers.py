@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("oxmodel")
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from schemez import helpers, jsonschema_to_code, openapi_to_code
 from schemez.functionschema import FunctionSchema
@@ -62,6 +62,7 @@ def test_recursive_model_to_code() -> None:
         child: Node | None = None
 
     code = model_to_python_code(Node)
+    assert model_to_python_code(Node, class_name="Node") == code
     assert code.count("class ") == 1
     assert "class Node(BaseModel):\n    child: Node | None = None" in code
 
@@ -74,6 +75,8 @@ def test_recursive_model_to_code() -> None:
         ("getUserInfo", "GetUserInfo"),
         ("_2fa", "Tool2fa"),
         ("天气", "Tool天气"),
+        ("area_m²", "AreaM"),
+        ("none", "None"),
     ],
 )
 def test_class_names_of_tools(name: str, expected: str) -> None:
@@ -81,6 +84,22 @@ def test_class_names_of_tools(name: str, expected: str) -> None:
     schema = FunctionSchema(name=name, parameters=SCHEMA, returns=SCHEMA)  # ty: ignore[invalid-argument-type]
     assert f"class {expected}Params(BaseModel):" in schema.to_parameter_model_code()
     assert f"class {expected}Response(BaseModel):" in schema.to_return_model_code()
+
+
+def test_model_names_win_over_titles() -> None:
+    class User_Record(BaseModel):  # noqa: N801
+        model_config = ConfigDict(title="API user v2")
+        name: str
+
+    class _Private(BaseModel):
+        name: str
+
+    class Empty(BaseModel):
+        pass
+
+    assert "class User_Record(BaseModel):" in model_to_python_code(User_Record)
+    assert "class Private(BaseModel):" in model_to_python_code(_Private)
+    assert "class Empty(BaseModel):\n    pass" in model_to_python_code(Empty)
 
 
 def test_openapi_to_code_from_text() -> None:

@@ -315,6 +315,7 @@ class ModelStore[T: BaseModel]:
 
     async def _load_schema(self, conn: aiosqlite.Connection) -> None:
         """Load and reconstruct model from stored schema."""
+        from schemez.helpers import to_class_name
         from schemez.schema_to_type import json_schema_to_pydantic_class
 
         # Check if meta table exists
@@ -344,7 +345,9 @@ class ModelStore[T: BaseModel]:
         self._import_path = meta.get("import_path")
 
         # Reconstruct the model class
-        self._model_type = json_schema_to_pydantic_class(schema)
+        self._model_type = json_schema_to_pydantic_class(
+            schema, class_name=to_class_name(model_name)
+        )
         self._columns = self._build_column_definitions()
 
     async def __aenter__(self) -> Self:

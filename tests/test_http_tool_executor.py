@@ -318,3 +318,21 @@ async def test_tool_functions_and_their_models(mock_handler: MockToolHandler):
     model = tools["move_to"].__globals__["MoveToInput"]
     assert model.model_validate({"p": {"x-pos": 1}}).model_dump() == {"p": {"x-pos": 1}}
     assert "input" not in tools["ping"].__annotations__
+
+
+async def test_input_models_of_similar_tools(mock_handler: MockToolHandler):
+    """`get_user` and `getUser` have their own input models; fields may be named like types."""
+    pytest.importorskip("oxmodel")
+    strings = {"type": "array", "items": {"type": "string"}}
+    schemas: list[Any] = [
+        {"name": "get_user", "parameters": {"type": "object", "properties": {"list": strings}}},
+        {"name": "getUser", "parameters": {"type": "object", "properties": {"str": strings}}},
+        {"name": "ping", "parameters": {"type": "object", "properties": {}}},
+    ]
+    executor = HttpToolExecutor(schemas, mock_handler)
+    mappings = await executor._get_tool_mappings()
+    assert mappings == {"get_user": "GetUserInput", "getUser": "GetUserInput_2", "ping": None}
+    tools = await executor.get_tool_functions()
+    for name, field in (("get_user", "list"), ("getUser", "str")):
+        model = tools[name].__annotations__["input"]
+        assert model.model_validate({field: ["x"]}).model_dump() == {field: ["x"]}
