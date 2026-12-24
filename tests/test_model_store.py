@@ -1,8 +1,15 @@
 """Tests for ModelStore."""
 
+import asyncio
 from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+import json
+from pathlib import Path
+from typing import Any
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, create_model
 import pytest
 
 from schemez.storage import ModelStore
@@ -344,3 +351,110 @@ async def test_reopened_model_keeps_its_name(tmp_path):
     async with await ModelStore.open(path) as store:
         assert store._model_type.__name__ == "UserRecord"
         assert [u.model_dump() for u in await store.all()] == [{"name": "Alice"}]
+
+
+class Color(Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value"),
+    [
+        (Color, Color.RED),
+        (Color | None, Color.RED),
+        (UUID, UUID(int=1)),
+        (Decimal, Decimal("1.50")),
+        (Path, Path("a/b")),
+        (set[int], {1}),
+        (list[SimpleModel], [SimpleModel(name="Alice", age=30)]),
+        (dict[str, SimpleModel], {"a": SimpleModel(name="Alice", age=30)}),
+        (dict[Color, int], {Color.RED: 1}),
+        (list[datetime], [datetime(2026, 1, 2, 3, 4)]),
+        (list[float], [1.5, float("inf")]),
+        (tuple[int, str], (1, "a")),
+    ],
+)
+async def test_types_json_does_not_know(annotation: Any, value: Any) -> None:
+    model = create_model("Item", value=(annotation, ...))
+    async with ModelStore(model) as store:
+        item = model(value=value)
+        assert await store.get(await store.insert(item)) == item
+        assert await store.query(value=value) == [item]
+
+
+async def test_stored_text_of_json_types_is_unchanged() -> None:
+    """Filters compare the text: rows of earlier versions are still found."""
+    value = {"b": [1, 2], "a": ["ü"]}
+    model = create_model("Item", value=(dict[str, list[Any]], ...))
+    async with ModelStore(model) as store:
+        await store.insert(model(value=value))
+        cursor = await store._ensure_connected().execute("SELECT value FROM item")
+        assert [row[0] for row in await cursor.fetchall()] == [json.dumps(value)]
+
+
+async def test_fields_with_alias() -> None:
+    class Address(BaseModel):
+        zip_code: str = Field(alias="zipCode")
+
+    class User(BaseModel):
+        user_name: str = Field(alias="userName")
+        nick: str | None = Field(default=None, validation_alias="nickName")
+        home: Address
+        others: list[Address] = []
+
+    address = {"zipCode": "12345"}
+    data = {"userName": "x", "nickName": "y", "home": address, "others": [address]}
+    user = User.model_validate(data)
+    async with ModelStore(User) as store:
+        assert await store.get(await store.insert(user)) == user
+        assert await store.query(user_name="x") == [user]
+
+
+async def test_writes_do_not_mix_with_a_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A write during insert_many waits: the batch stays atomic, and the write is kept."""
+    async with ModelStore(SimpleModel) as store:
+        first = await store.insert(SimpleModel(name="first", age=0))
+        insert_row = store._insert_row
+        in_batch = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def insert_row_slowly(conn: Any, instance: Any) -> int:
+            if instance.name == "bad":
+                in_batch.set()
+                await resume.wait()
+                raise RuntimeError(instance.name)
+            return await insert_row(conn, instance)
+
+        monkeypatch.setattr(store, "_insert_row", insert_row_slowly)
+        names = ["batch", "bad"]
+        batch = asyncio.create_task(
+            store.insert_many([SimpleModel(name=name, age=1) for name in names])
+        )
+        await in_batch.wait()
+        insert = asyncio.create_task(store.insert(SimpleModel(name="single", age=2)))
+        delete = asyncio.create_task(store.delete(first))
+        # Both wait for the lock, for as long as the batch isn't finished
+        done, _ = await asyncio.wait([insert, delete], timeout=0.05)
+        resume.set()
+        with pytest.raises(RuntimeError, match="bad"):
+            await batch
+        assert not done
+        await insert
+        assert await delete
+        assert [user.name for user in await store.all()] == ["single"]
+
+
+async def test_failed_insert_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with ModelStore(SimpleModel) as store:
+        conn = store._ensure_connected()
+        commit = conn.commit
+
+        async def failing_commit() -> None:
+            raise RuntimeError("commit")
+
+        monkeypatch.setattr(conn, "commit", failing_commit)
+        with pytest.raises(RuntimeError, match="commit"):
+            await store.insert(SimpleModel(name="lost", age=1))
+        monkeypatch.setattr(conn, "commit", commit)
+        await store.insert(SimpleModel(name="kept", age=1))
+        assert [user.name for user in await store.all()] == ["kept"]
