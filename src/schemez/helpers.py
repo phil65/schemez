@@ -9,6 +9,7 @@ from pathlib import Path
 import types
 import typing
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+import unicodedata
 from urllib.request import urlopen
 
 from pydantic import BaseModel, RootModel
@@ -86,13 +87,47 @@ def strip_module_header(code: str) -> str:
     return code.split("from __future__ import annotations\n", 1)[-1].strip()
 
 
+RESERVED_NAMES = frozenset({
+    *("__all__", "__builtins__", "_result", "Any", "BaseModel", "ConfigDict", "Field"),
+    *("Literal", "RootModel", "typing", "json", "httpx2", "Client", "SERVERS"),
+    *("_clients", "get_mcp_client", "call_mcp_tool", "close_all_mcp_connections"),
+    *("_encode_query_params", "_raise_for_tool_error"),
+})
+"""Names the generated modules and namespaces use themselves: no tool may replace them."""
+
+
+def str_literal(text: str) -> str:
+    """Source of a string literal for any text: in double quotes if possible, else its repr.
+
+    Generated code must not contain text from a schema in another form than this,
+    `docstring_literal` or `to_identifier`: a quote in it would end the literal.
+    """
+    if text.isprintable() and "\\" not in text and '"' not in text:
+        return f'"{text}"'
+    return repr(text)
+
+
+def docstring_literal(text: str) -> str:
+    """Source of a string literal for any text: triple-quoted if possible, else its repr."""
+    if (
+        all(c.isprintable() or c == "\n" for c in text)
+        and "\\" not in text
+        and '"""' not in text
+        and not text.endswith('"')
+    ):
+        return f'"""{text}"""'
+    return repr(text)
+
+
 def to_identifier(name: str) -> str:
     """A Python identifier for a tool name (`resolve-library-id` -> `resolve_library_id`).
 
     Characters not allowed in identifiers become `_`, a leading digit gets a `_` prefix
-    and keywords a `_` suffix (`import` -> `import_`).
+    and keywords a `_` suffix (`import` -> `import_`). The result is normalized, as
+    Python does it with names in source code.
     """
     ident = "".join(c if f"_{c}".isidentifier() else "_" for c in name) or "_"
+    ident = unicodedata.normalize("NFKC", ident)
     if not ident.isidentifier():  # a leading digit
         ident = f"_{ident}"
     return f"{ident}_" if keyword.iskeyword(ident) else ident
@@ -101,7 +136,7 @@ def to_identifier(name: str) -> str:
 def to_class_name(name: str) -> str:
     """A class name for a tool or model name (`resolve-library-id` -> `ResolveLibraryId`)."""
     if name.isidentifier() and name[0].isupper():
-        return name
+        return unicodedata.normalize("NFKC", name)
     name = "".join(word[:1].upper() + word[1:] for word in to_identifier(name).split("_"))
     return name if name[:1].isupper() else f"Tool{name}"
 

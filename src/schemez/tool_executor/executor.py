@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
@@ -11,7 +12,16 @@ from upath import UPath
 
 from schemez import log
 from schemez.functionschema import FunctionSchema
-from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name, unique_name
+from schemez.helpers import (
+    RESERVED_NAMES,
+    docstring_literal,
+    jsonschema_to_code,
+    str_literal,
+    strip_module_header,
+    to_class_name,
+    to_identifier,
+    unique_name,
+)
 
 
 if TYPE_CHECKING:
@@ -85,24 +95,37 @@ class HttpToolExecutor:
 
         return self._tool_mappings
 
-    def _generate_http_wrapper(self, schema: FunctionSchema, input_class_name: str | None) -> str:
-        """Generate HTTP wrapper function (without `input` for a tool without parameters)."""
-        name = schema.name
+    async def _get_function_names(self) -> dict[str, str]:
+        """Get tool name to function name mappings (`resolve-id` -> `resolve_id`)."""
+        tool_mappings = await self._get_tool_mappings()
+        taken = {*RESERVED_NAMES, *filter(None, tool_mappings.values())}
+        names: dict[str, str] = {}
+        for tool_name in tool_mappings:
+            names[tool_name] = unique_name(to_identifier(tool_name), taken)
+            taken.add(names[tool_name])
+        return names
+
+    def _generate_http_wrapper(
+        self, schema: FunctionSchema, name: str, input_class_name: str | None
+    ) -> str:
+        """Generate HTTP wrapper function (without `input` for a tool without parameters).
+
+        Everything from the schema gets into the code as a literal or an identifier.
+        """
         params = f"input: {input_class_name}" if input_class_name else ""
         payload = 'input.model_dump(mode="json")' if input_class_name else "{}"
         args_doc = "\n    Args:\n        input: Function parameters\n" if input_class_name else ""
+        returns_doc = "    Returns:\n        String response from the tool server\n    "
+        doc = docstring_literal(f"{schema.description or ''}\n{args_doc}\n{returns_doc}")
+        url = f"{self.base_url}/tools/{quote(schema.name, safe='', errors='replace')}"
 
-        return f'''
+        return f"""
 async def {name}({params}) -> str:
-    """{schema.description or ""}
-{args_doc}
-    Returns:
-        String response from the tool server
-    """
+    {doc}
     import httpx2
     async with httpx2.AsyncClient() as client:
         response = await client.post(
-            "{self.base_url}/tools/{name}",
+            {str_literal(url)},
             json={payload},
             timeout=30.0
         )
@@ -117,7 +140,7 @@ async def {name}({params}) -> str:
             msg = f"Tool error ({{response.status_code}}): {{detail}}"
             raise httpx2.HTTPStatusError(msg, request=response.request, response=response)
         return response.json()
-'''
+"""
 
     async def generate_tools_code(self) -> str:
         """Generate HTTP wrapper tools as Python code."""
@@ -129,6 +152,7 @@ async def {name}({params}) -> str:
 
         schemas = await self._load_schemas()
         tool_mappings = await self._get_tool_mappings()
+        function_names = await self._get_function_names()
         # No future import: executed code has no module where pydantic could look up strings.
         code_parts = ['"""Generated HTTP wrapper tools."""\n']
 
@@ -141,8 +165,9 @@ async def {name}({params}) -> str:
                 code = jsonschema_to_code(function_schema.parameters, input_class_name)
                 code_parts.append(strip_module_header(code) + "\n")
                 all_exports.append(input_class_name)
-            code_parts.append(self._generate_http_wrapper(function_schema, input_class_name))
-            all_exports.append(function_schema.name)
+            name = function_names[function_schema.name]
+            code_parts.append(self._generate_http_wrapper(function_schema, name, input_class_name))
+            all_exports.append(name)
 
         # Add exports
         code_parts.append(f"\n__all__ = {all_exports}\n")
@@ -219,9 +244,9 @@ async def {name}({params}) -> str:
         logger.debug("Code execution completed in %.2fs", exec_elapsed)
 
         # Extract tool functions
-        tool_mappings = await self._get_tool_mappings()
+        function_names = await self._get_function_names()
         tool_functions: dict[str, Callable[..., Any]] = {
-            tool_name: namespace[tool_name] for tool_name in tool_mappings if tool_name in namespace
+            tool_name: namespace[name] for tool_name, name in function_names.items()
         }
         self._tool_functions = tool_functions
 
@@ -291,7 +316,7 @@ async def main():
     executor = HttpToolExecutor(
         schemas=[],  # Add your schema files/dicts here
         handler=my_tool_handler,
-        base_url="{self.base_url}"
+        base_url={str_literal(self.base_url)}
     )
 
     await executor.start_server()

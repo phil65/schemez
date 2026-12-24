@@ -63,7 +63,8 @@ def get_description(field_schema: dict[str, Any]) -> str | None:
     """Get first line of field description."""
     desc = field_schema.get("description", "")
     if desc:
-        first_line = desc.split("\n")[0].strip()
+        # Not only at "\n": YAML ends a comment at every line break
+        first_line = desc.splitlines()[0].strip()
         return first_line[:100] + "..." if len(first_line) > 100 else first_line  # noqa: PLR2004
     return None
 
