@@ -1,5 +1,16 @@
+import functools
 import inspect
-from typing import Any, Literal, NotRequired, TypedDict, cast
+import re
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
+
+import referencing.exceptions
+
+from schemez.helpers import unique_name
+from schemez.jsonschema_utils import create_resolver, merge_schemas
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 class PropertyBase(TypedDict, total=False):
@@ -30,7 +41,7 @@ class ObjectProperty(PropertyBase):
     type: Literal["object"]
     properties: NotRequired[dict[str, Property]]
     required: NotRequired[list[str]]
-    additionalProperties: NotRequired[bool]
+    additionalProperties: NotRequired[bool | Property]
 
 
 Property = ArrayProperty | ObjectProperty | SimpleProperty
@@ -73,14 +84,14 @@ class OpenAIFunctionTool(TypedDict):
 
 
 def _create_simple_property(
-    type_str: Literal["string", "number", "integer", "boolean"],
+    type_str: Literal["string", "number", "integer", "boolean"] | None,
     description: str | None = None,
     enum_values: list[Any] | None = None,
     default: Any = None,
     fmt: str | None = None,
 ) -> SimpleProperty:
-    """Create a simple property."""
-    prop: SimpleProperty = {"type": type_str}
+    """Create a simple property (without a type: any value)."""
+    prop = cast(SimpleProperty, {} if type_str is None else {"type": type_str})
     if description is not None:
         prop["description"] = description
     if enum_values is not None:
@@ -110,7 +121,7 @@ def _create_object_property(
     description: str | None = None,
     properties: dict[str, Property] | None = None,
     required: list[str] | None = None,
-    additional_properties: bool | None = None,
+    additional_properties: bool | Property | None = None,
 ) -> ObjectProperty:
     """Create an object property.
 
@@ -118,7 +129,7 @@ def _create_object_property(
         description: Optional property description
         properties: Optional dict of property definitions
         required: Optional list of required property names
-        additional_properties: Whether to allow additional properties
+        additional_properties: Whether to allow additional properties, or their schema
 
     Returns:
         Object property definition
@@ -135,40 +146,121 @@ def _create_object_property(
     return prop
 
 
+class SchemaRefs:
+    """The `$ref` s of a schema, to replace them while its properties are cleaned.
+
+    A reference becomes the cleaned schema it points to. Only a recursive type stays a
+    reference, its cleaned definition is in `defs`.
+    """
+
+    def __init__(self, schema: Mapping[str, Any]) -> None:
+        self._schema = schema
+        self.defs: dict[str, Any] = {}
+        self._names: dict[int, str] = {}  # of recursive definitions, by id of the target
+        self._active: set[int] = set()
+        self._cleaned: dict[int, Property] = {}
+
+    @functools.cached_property
+    def _resolver(self) -> Any:
+        # Whatever dialect it names: only its references matter
+        return create_resolver({k: v for k, v in self._schema.items() if k != "$schema"})
+
+    def clean(self, ref: str) -> Property:
+        """The cleaned target of a reference (`{}`, any value, if it can't be resolved)."""
+        try:
+            target = self._resolver.lookup(ref).contents
+        except referencing.exceptions.Unresolvable:
+            return cast(Property, {})
+        if not isinstance(target, dict):  # `true`
+            return cast(Property, {})
+        key = id(target)
+        if key in self._active and key not in self._names:
+            name = re.sub(r"[^\w.-]", "", ref.rsplit("/", 1)[-1]) or "Model"
+            self._names[key] = unique_name(name, self._names.values())
+        if key not in self._active and key not in self._cleaned:
+            self._active.add(key)
+            self._cleaned[key] = clean_property(target, refs=self)
+            self._active.remove(key)
+            if key in self._names:
+                self.defs[self._names[key]] = self._cleaned[key]
+        if key in self._names:
+            return cast(Property, {"$ref": f"#/$defs/{self._names[key]}"})
+        return self._cleaned[key]
+
+
+def _type_of_values(values: list[Any]) -> str | None:
+    """The JSON type of all the values, if they have a common one."""
+    types = {type(value) for value in values}
+    if types == {int, float}:
+        return "number"
+    names = {str: "string", bool: "boolean", int: "integer", float: "number"}
+    return names.get(types.pop()) if len(types) == 1 else None
+
+
+def _merge_cleaned(parts: list[Property]) -> Property:
+    """The parts of an `allOf` as one property."""
+    if len(parts) > 1 and any("$ref" in part for part in parts):  # a recursive type
+        return cast(Property, {"allOf": parts})
+    result = functools.reduce(merge_schemas, cast(list[dict[str, Any]], parts), {})
+    for name, prop in result.get("properties", {}).items():
+        if "allOf" in prop:  # in several parts
+            result["properties"][name] = _merge_cleaned(prop["allOf"])
+    return cast(Property, result)
+
+
+def _clean_reference(prop: dict[str, Any], description: str | None, refs: SchemaRefs) -> Property:
+    """Replace a `$ref` or `allOf` by the schema it stands for."""
+    if "$ref" in prop:
+        result = refs.clean(prop["$ref"]).copy()
+    else:
+        rest = {k: v for k, v in prop.items() if k not in {"allOf", "description", "default"}}
+        parts = [rest, *(part for part in prop["allOf"] if isinstance(part, dict))]
+        cleaned = [clean_property(part, refs=refs) for part in parts]
+        result = _merge_cleaned([part for part in cleaned if part != {}]).copy()
+    if description is not None:
+        result["description"] = description
+    if prop.get("default") is not None and result.get("type") not in {"array", "object"}:
+        cast(dict[str, Any], result)["default"] = prop["default"]
+    return result
+
+
 def clean_property(
     prop: dict[str, Any],
     description: str | None = None,
+    refs: SchemaRefs | None = None,
 ) -> Property:
     """Convert complex schema properties to simple OpenAI-compatible types.
 
     Args:
         prop: Complex property definition
         description: Optional property description
+        refs: References of the schema with the property (default: those of `prop` itself)
 
     Returns:
         Simplified Property compatible with OpenAI
     """
     description = description or prop.get("description")
+    refs = refs or SchemaRefs(prop)
+    if "$ref" in prop or isinstance(prop.get("allOf"), list):
+        return _clean_reference(prop, description, refs)
     if isinstance(prop.get("type"), list):  # {"type": ["string", "null"]}
         members = [{**prop, "type": t} for t in prop["type"]]
         rest = {k: v for k, v in prop.items() if k != "type"}
-        return clean_property({**rest, "anyOf": members}, description)
+        return clean_property({**rest, "anyOf": members}, description, refs)
     if "anyOf" in prop or "oneOf" in prop:
         subschemas = [s for s in prop.get("anyOf", prop.get("oneOf", [])) if isinstance(s, dict)]
         members = [s for s in subschemas if s.get("type") != "null"]
         nullable = len(members) < len(subschemas)
         default = None if nullable else prop.get("default")
-        if not members:
-            return _create_simple_property("string", description=description)
-        cleaned = [clean_property(m) for m in members]
+        cleaned = [clean_property(m, refs=refs) for m in members or [{"type": "string"}]]
         if len(cleaned) == 1:  # `X | None`: X, the default None makes it optional
-            result = cleaned[0]
+            result = cleaned[0].copy()
         else:
             unique: list[Property] = []
             for c in cleaned:
                 if c not in unique:
                     unique.append(c)
-            result = unique[0] if len(unique) == 1 else cast(Property, {"anyOf": unique})
+            result = unique[0].copy() if len(unique) == 1 else cast(Property, {"anyOf": unique})
         if description is not None:
             result["description"] = description
         if default is not None:
@@ -177,30 +269,37 @@ def clean_property(
             result.pop("default", None)
         return result
 
-    if prop.get("type") == "array":
+    if prop.get("type") == "array" or ("type" not in prop and "items" in prop):
         items = prop.get("items", {"type": "string"})
         if isinstance(items, dict):
-            items = clean_property(items)
+            items = clean_property(items, refs=refs)
         return _create_array_property(
             items=items,
             description=description or prop.get("description"),
         )
 
-    if prop.get("type") == "object":
+    if prop.get("type") == "object" or ("type" not in prop and "properties" in prop):
         sub_props = prop.get("properties", {})
-        cleaned_props = {name: clean_property(p) for name, p in sub_props.items()}
+        cleaned_props = {name: clean_property(p, refs=refs) for name, p in sub_props.items()}
+        additional = prop.get("additionalProperties")
+        if isinstance(additional, dict):
+            additional = clean_property(additional, refs=refs)
         return _create_object_property(
             description=description or prop.get("description"),
             properties=cleaned_props,
             required=prop.get("required"),
+            additional_properties=additional,
         )
 
-    type_str = prop.get("type", "string")
-    if type_str not in {"string", "number", "integer", "boolean"}:
+    type_str = prop.get("type")
+    if type_str is None:
+        values = prop.get("enum") or ([prop["const"]] if "const" in prop else [])
+        type_str = _type_of_values(values)
+    elif type_str not in {"string", "number", "integer", "boolean"}:
         type_str = "string"
 
     return _create_simple_property(
-        type_str=type_str,
+        type_str=cast(Any, type_str),
         description=description or prop.get("description"),
         enum_values=prop.get("enum"),
         default=prop.get("default"),

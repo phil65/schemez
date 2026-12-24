@@ -25,6 +25,7 @@ from schemez.functionschema.helpers import (
 from schemez.functionschema.typedefs import (
     OpenAIFunctionDefinition,
     OpenAIFunctionTool,
+    SchemaRefs,
     ToolParameters,
     clean_property,
 )
@@ -243,9 +244,10 @@ class FunctionSchema(pydantic.BaseModel):
 
         # Clean up properties that have advanced JSON Schema features
         properties = param_dict.get("properties", {})
+        refs = SchemaRefs(param_dict)
         cleaned_props: dict[str, Property] = {}
         for prop_name, prop in properties.items():
-            cleaned_props[prop_name] = clean_property(prop)
+            cleaned_props[prop_name] = clean_property(prop, refs=refs)
         required = param_dict.get("required", [])
         if not isinstance(required, list):
             msg = "Schema required field must be a list"
@@ -253,6 +255,8 @@ class FunctionSchema(pydantic.BaseModel):
         parameters: ToolParameters = {"type": "object", "properties": cleaned_props}
         if required:
             parameters["required"] = required
+        if refs.defs:  # recursive types
+            parameters["$defs"] = refs.defs
         return cls(
             name=name,
             description=schema.get("description"),
