@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 from upath import UPath
 
@@ -144,34 +144,45 @@ async def {name}({params}) -> str:
         return self._tools_code
 
     async def generate_server_app(self) -> FastAPI:
-        """Create configured FastAPI server."""
+        """Create configured FastAPI server.
+
+        The handler gets the arguments as a model of the tool's parameters; arguments that
+        don't fit the schema are answered with status 422.
+        """
         from fastapi import FastAPI, HTTPException
+
+        from schemez.code_generation.route_helpers import create_param_model
 
         if self._server_app is not None:
             return self._server_app
 
-        tool_mappings = await self._get_tool_mappings()
+        class NoInput(BaseModel):
+            """Input of a tool without parameters."""
+
+        input_models: dict[str, type[BaseModel]] = {}
+        for schema_dict in await self._load_schemas():
+            schema = FunctionSchema.from_dict(schema_dict)
+            input_models[schema.name] = create_param_model(dict(schema.parameters)) or NoInput
         app = FastAPI(title="Tool Server", version="1.0.0")
 
         @app.post("/tools/{tool_name}")
         async def handle_tool_call(tool_name: str, input_data: dict[str, Any]) -> str:
             """Generic endpoint that routes all tool calls to user handler."""
             # Validate tool exists
-            if tool_name not in tool_mappings:
-                tools = list(tool_mappings.keys())
+            if tool_name not in input_models:
+                tools = list(input_models)
                 detail = f"Tool '{tool_name}' not found. Available: {tools}"
                 raise HTTPException(status_code=404, detail=detail)
 
-            # Create a simple BaseModel for validation
-            class DynamicInput(BaseModel):
-                pass
-
-            # Add fields dynamically (basic validation only)
-            dynamic_input = DynamicInput(**input_data)
+            try:
+                tool_input = input_models[tool_name].model_validate(input_data)
+            except ValidationError as e:
+                errors = e.errors(include_url=False, include_context=False)
+                raise HTTPException(status_code=422, detail=errors) from e
 
             # Call user's handler
             try:
-                return await self.handler(tool_name, dynamic_input)
+                return await self.handler(tool_name, tool_input)
             except Exception as e:
                 msg = f"Tool execution failed: {e}"
                 raise HTTPException(status_code=500, detail=msg) from e
@@ -214,18 +225,16 @@ async def {name}({params}) -> str:
         Args:
             host: Host to bind to
             port: Port to bind to
-            background: If True, run server in background task
+            background: If True, run server in background task, else until it is stopped
         """
         import uvicorn
 
         app = await self.generate_server_app()
-
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
         if background:
-            config = uvicorn.Config(app, host=host, port=port)
-            server = uvicorn.Server(config)
             return asyncio.create_task(server.serve())
 
-        uvicorn.run(app, host=host, port=port)
+        await server.serve()
         return None
 
     async def save_to_files(self, output_dir: JoinablePathLike) -> dict[str, UPath]:

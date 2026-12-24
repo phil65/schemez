@@ -187,6 +187,60 @@ async def test_generate_server_app(weather_schema: dict[str, Any], mock_handler:
     assert app.version == "1.0.0"
 
 
+async def test_server_passes_the_arguments(
+    weather_schema: dict[str, Any], mock_handler: MockToolHandler
+):
+    """The handler gets the validated arguments, wrong ones are reported."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("oxmodel")
+    import httpx2
+
+    ping = {"name": "ping", "parameters": {"type": "object", "properties": {}}}
+    app = await HttpToolExecutor([weather_schema, ping], mock_handler).generate_server_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        arguments = {"location": "Berlin", "units": "fahrenheit"}
+        response = await client.post("/tools/get_weather", json=arguments)
+        assert response.json() == "Weather in Berlin: sunny, 72°F"
+        response = await client.post("/tools/get_weather", json={"location": "Rome"})
+        assert response.json() == "Weather in Rome: sunny, 22°C"
+        response = await client.post("/tools/ping", json={})
+        assert response.status_code == 200  # noqa: PLR2004
+        assert len(mock_handler.calls) == 3  # noqa: PLR2004
+
+        for wrong in ({}, {"location": 5}, {"location": "Berlin", "units": "kelvin"}):
+            response = await client.post("/tools/get_weather", json=wrong)
+            assert response.status_code == 422  # noqa: PLR2004
+            field = "units" if "units" in wrong else "location"
+            assert [error["loc"] for error in response.json()["detail"]] == [[field]]
+        response = await client.post("/tools/unknown", json={})
+        assert response.status_code == 404  # noqa: PLR2004
+        assert len(mock_handler.calls) == 3  # noqa: PLR2004
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_start_server_in_running_loop(
+    background: bool,
+    weather_schema: dict[str, Any],
+    mock_handler: MockToolHandler,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("fastapi")
+    served: list[tuple[str, int]] = []
+
+    async def serve(self: Any) -> None:
+        served.append((self.config.host, self.config.port))
+
+    monkeypatch.setattr(uvicorn.Server, "serve", serve)
+    executor = HttpToolExecutor([weather_schema], mock_handler)
+    task = await executor.start_server("127.0.0.1", 1234, background=background)
+    assert (task is not None) == background
+    if task:
+        await task
+    assert served == [("127.0.0.1", 1234)]
+
+
 async def test_get_tool_functions(weather_schema: dict[str, Any], mock_handler: MockToolHandler):
     """Test getting ready-to-use tool functions."""
     executor = HttpToolExecutor([weather_schema], mock_handler)
