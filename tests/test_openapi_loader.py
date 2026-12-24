@@ -1,7 +1,7 @@
 """OpenAPI spec loading and operation parsing (``schemez.openapi.loader``)."""
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -105,3 +105,46 @@ def test_yaml_external_ref_cannot_construct_python_objects(tmp_path: Path) -> No
     )
     loaded = load_openapi_spec(spec)
     assert not isinstance(loaded["components"]["schemas"]["Pet"].get("type"), int)
+
+
+def _body_params(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    body = {"required": True, "content": {"application/json": {"schema": schema}}}
+    paths = {"/pets": {"post": {"operationId": "add_pet", "requestBody": body}}}
+    return parse_operations(paths)["add_pet"]["parameters"]
+
+
+def test_request_body_with_all_of() -> None:
+    """The usual way to extend a schema: base and extension both give parameters."""
+    base = {
+        "type": "object",
+        "required": ["name"],
+        "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+    }
+    extended = {"allOf": [base, {"properties": {"tag": {"type": "string"}}}]}
+    schema = {
+        "allOf": [extended, {"required": ["age"], "properties": {"age": {"minimum": 0}}}],
+        "properties": {"owner": {"allOf": [{"type": "string"}], "description": "The owner"}},
+    }
+    params = _body_params(schema)
+    assert {p["name"]: (p["required"], p["schema"]) for p in params} == {
+        "owner": (False, {"type": "string", "description": "The owner"}),
+        "name": (True, {"type": "string"}),
+        "age": (True, {"type": "integer", "minimum": 0}),
+        "tag": (False, {"type": "string"}),
+    }
+    assert {p["in"] for p in params} == {"body"}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array", "items": {"type": "string"}},
+        {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+        {"allOf": [{"$ref": "#/components/schemas/Cyclic"}]},
+    ],
+)
+def test_unsupported_request_body_is_logged(
+    schema: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    assert _body_params(schema) == []
+    assert "add_pet has no body" in caplog.text
