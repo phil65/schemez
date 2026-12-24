@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable  # noqa: TC003
 import concurrent.futures
+import inspect
 from typing import TYPE_CHECKING, Any, TypeVar, assert_never, overload
 
 from schemez.functionschema import create_schema
@@ -67,7 +68,9 @@ class ExecutableFunction[T_co]:
         func: Callable[..., Any] = self.func
         match self.function_type:
             case "sync":
-                return func(*args, **kwargs)
+                result = func(*args, **kwargs)
+                # E.g. from a lambda around an async function
+                return _run_coroutine(lambda: result) if inspect.iscoroutine(result) else result
             case "async":
                 return _run_coroutine(lambda: func(*args, **kwargs))
             case "sync_generator":
@@ -106,7 +109,8 @@ class ExecutableFunction[T_co]:
         func: Callable[..., Any] = self.func
         match self.function_type:
             case "sync":
-                return func(*args, **kwargs)
+                result = func(*args, **kwargs)
+                return await result if inspect.isawaitable(result) else result
             case "async":
                 return await func(*args, **kwargs)
             case "sync_generator":
@@ -139,7 +143,8 @@ class ExecutableFunction[T_co]:
                 async for x in func(*args, **kwargs):
                     yield x
             case "sync":
-                yield func(*args, **kwargs)
+                result = func(*args, **kwargs)
+                yield await result if inspect.isawaitable(result) else result
             case "async":
                 yield await func(*args, **kwargs)
             case _ as unreachable:
