@@ -1,11 +1,62 @@
 """Utility functions for schema -> YAML conversion."""
 
+import collections.abc
+from datetime import date
+from enum import Enum
 import re
 from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import Secret, SecretBytes, SecretStr
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
+
+
+def to_yaml_data(value: Any) -> Any:  # noqa: PLR0911
+    """Dumped data with plain YAML types only, so that a safe loader can read it back.
+
+    PyYAML writes other types (enums, tuples, paths, UUIDs, ...) with `!!python/...` tags,
+    which only its unsafe loader accepts. They become what pydantic validates back to the
+    same value: the value of an enum, a list for a tuple, the text of a path. Secrets are
+    written in plain text. Objects without such a form are returned as they are.
+    """
+    match value:
+        case None | bool() | date():  # date: also datetime
+            return value
+        case Enum():
+            return to_yaml_data(value.value)
+        case SecretStr() | SecretBytes() | Secret():
+            return to_yaml_data(value.get_secret_value())
+        case str():
+            return str.__str__(value)  # without a subclass
+        case int():
+            return int(value)
+        case float():
+            return float(value)
+        case bytes() | bytearray():
+            return bytes(value)
+        case collections.abc.Mapping():
+            return {_to_yaml_key(k): to_yaml_data(v) for k, v in value.items()}
+        case collections.abc.Set():
+            items = [to_yaml_data(v) for v in value]
+            hashable = all(isinstance(i, collections.abc.Hashable) for i in items)
+            return set(items) if hashable else items
+        case collections.abc.Sequence():
+            return [to_yaml_data(v) for v in value]
+    try:
+        return to_jsonable_python(value)
+    except PydanticSerializationError:
+        return value
+
+
+def _to_yaml_key(key: Any) -> Any:
+    """A mapping key: a list (from a tuple) can't be one, the JSON form `1,2` can."""
+    data = to_yaml_data(key)
+    if isinstance(data, collections.abc.Hashable):
+        return data
+    return next(iter(to_jsonable_python({key: None})))
 
 
 def get_description(field_schema: dict[str, Any]) -> str | None:
@@ -146,7 +197,7 @@ def create_yaml_description(
         mode=mode,
     )
     base_yaml = yamling.dump_yaml(
-        data,
+        to_yaml_data(data),
         sort_keys=sort_keys,
         indent=indent,
         default_flow_style=default_flow_style,
