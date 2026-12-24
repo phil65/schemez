@@ -1,5 +1,6 @@
 """Helpers for BaseModels."""
 
+import ast
 import collections.abc
 import contextlib
 import importlib
@@ -244,14 +245,55 @@ def merge_models[T: BaseModel](base: T, overlay: T) -> T:
     return base.__class__.model_validate(merged_data)
 
 
+_SAFE_TYPES: dict[str, Any] = {
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "list": list,
+    "dict": dict,
+    "set": set,
+    "tuple": tuple,
+    "Any": Any,
+    # Add other safe types as needed
+}
+
+
+def _resolve_type_node(node: ast.expr) -> Any:
+    """Build a type from the syntax tree of a type string, using only `_SAFE_TYPES`.
+
+    Raises:
+        ValueError: If the expression has anything else in it
+    """
+    match node:
+        case ast.Name(id=name) if name in _SAFE_TYPES:
+            return _SAFE_TYPES[name]
+        case ast.Constant(value=None):
+            return None
+        case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+            return _resolve_type_node(left) | _resolve_type_node(right)
+        case ast.Subscript(value=ast.Name(id="tuple"), slice=ast.Tuple(elts=[item, end])) if (
+            isinstance(end, ast.Constant) and end.value is ...
+        ):
+            return tuple[_resolve_type_node(item), ...]
+        case ast.Subscript(value=ast.Name() as generic, slice=ast.Tuple(elts=items)):
+            return _resolve_type_node(generic)[tuple(_resolve_type_node(i) for i in items)]
+        case ast.Subscript(value=ast.Name() as generic, slice=item):
+            return _resolve_type_node(generic)[_resolve_type_node(item)]
+        case _:
+            msg = f"Not allowed in a type: {ast.unparse(node)}"
+            raise ValueError(msg)
+
+
 def resolve_type_string(type_string: str, safe: bool = True) -> type:
     """Convert a string representation to an actual Python type.
 
     Args:
         type_string: String representation of a type (e.g. "list[str]", "int")
-        safe: If True, uses a limited set of allowed types. If False, allows any valid
-              Python type expression but has potential security implications
-              if input is untrusted
+        safe: If True, nothing is evaluated: only str, int, float, bool, list, dict, set,
+              tuple, Any and None are allowed, with type arguments and unions (`X | None`).
+              If False, allows any valid Python type expression but has potential
+              security implications if input is untrusted
 
     Returns:
         The corresponding Python type
@@ -260,22 +302,8 @@ def resolve_type_string(type_string: str, safe: bool = True) -> type:
         ValueError: If the type string cannot be resolved
     """
     if safe:
-        # Create a safe context with just the allowed types
-        type_context = {
-            "str": str,
-            "int": int,
-            "float": float,
-            "bool": bool,
-            "list": list,
-            "dict": dict,
-            "set": set,
-            "tuple": tuple,
-            "Any": Any,
-            # Add other safe types as needed
-        }
-
         try:
-            return eval(type_string, {"__builtins__": {}}, type_context)
+            return _resolve_type_node(ast.parse(type_string.strip(), mode="eval").body)
         except Exception as e:
             msg = f"Failed to resolve type {type_string} in safe mode"
             raise ValueError(msg) from e

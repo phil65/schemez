@@ -461,3 +461,11 @@ if __name__ == "__main__":
     test_const_constraint()
     test_enum_type()
     test_enum_with_default()
+
+
+def test_type_is_not_evaluated():
+    """A type is a name with arguments, other expressions are an error."""
+    text = "[c for c in ().__class__.__base__.__subclasses__()][0] or str"
+    schema_def = InlineSchemaDef.model_validate({"fields": {"a": {"type": text}}})
+    with pytest.raises(ValueError, match="Failed to resolve type"):
+        schema_def.get_schema()
