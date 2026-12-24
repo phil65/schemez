@@ -1,10 +1,15 @@
 """Tests for YAML with comments functionality."""
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
+import pytest
 
 from schemez.schema import Schema
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class DatabaseConfig(Schema):
@@ -304,3 +309,77 @@ def test_validate_uses_the_validated_instance():
     constructed = create_yaml_description(Shouting)
     assert validated == constructed.upper().replace("WORD:", "word:")
     assert validated != constructed
+
+
+class Note(Schema):
+    """A model with values that go over several lines."""
+
+    note: str
+    """A note."""
+
+    notes: list[str] = Field(default_factory=list)
+    """More notes."""
+
+
+class Notebook(Note):
+    """A model with nested notes."""
+
+    children: list[Note] = Field(default_factory=list)
+    """Child notes."""
+
+    child: Note | None = None
+    """One child note."""
+
+    last: int = 1
+    """The last field."""
+
+
+TEXTS = [
+    "word " * 40 + "end",
+    "a: b\nc: d\n",
+    "a: b\nnote: d",
+    "# x " * 30,
+    "it's: long " * 20,
+    "ends with '\nlast: 5",
+    'quotes " and \\ ' * 20,
+    "\n\n",
+    "ünicode\u2028last: 5",
+    "- item\n- item",
+    "short",
+]
+
+
+@pytest.mark.parametrize("text", TEXTS, ids=range(len(TEXTS)))
+@pytest.mark.parametrize("default_flow_style", [None, False, True])
+def test_comments_do_not_change_values(text: str, default_flow_style: bool | None) -> None:
+    leaf = Note(note=text, notes=[text, "short"])
+    instance = Notebook(note=text, notes=[text, text], last=5, children=[leaf, leaf], child=leaf)
+    commented = instance.model_dump_yaml(
+        comments=True, sort_keys=False, default_flow_style=default_flow_style
+    )
+    assert Notebook.from_yaml(commented) == instance
+    if not default_flow_style:
+        assert "\nlast: 5  # The last field.\n" in commented
+
+
+def test_comment_of_a_long_value_is_above_it() -> None:
+    child = Note(note="word " * 40)
+    lines = Notebook(note="short", child=child).model_dump_yaml(comments=True).split("\n")
+    (above,) = [i for i, line in enumerate(lines) if line == "  # A note."]
+    assert lines[above + 1].startswith("  note: 'word word")
+    assert "note: short  # A note." in lines
+
+
+def test_saved_none_is_not_replaced_by_the_default(tmp_path: Path) -> None:
+    class Limits(Schema):
+        timeout: int | None = 30
+        retries: int | None
+        note: str | None = None
+
+    class Config(Schema):
+        limits: Limits
+
+    config = Config(limits=Limits(timeout=None, retries=None))
+    path = tmp_path / "config.yaml"
+    config.save(path)
+    assert Config.from_yaml(path.read_text("utf-8")) == config

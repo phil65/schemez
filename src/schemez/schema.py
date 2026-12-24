@@ -353,7 +353,7 @@ class Schema(BaseModel):
         return "\n".join(commented_lines)
 
     def save(self, path: JoinablePathLike, overwrite: bool = False) -> None:
-        """Save configuration to a YAML file.
+        """Save configuration to a YAML file, including fields that are None.
 
         Args:
             path: Path to save the configuration to
@@ -363,7 +363,7 @@ class Schema(BaseModel):
             OSError: If file cannot be written
             ValueError: If path is invalid
         """
-        yaml_str = self.model_dump_yaml()
+        yaml_str = self.model_dump_yaml(exclude_none=False)
         try:
             file_path = upath.UPath(path)
             if file_path.exists() and not overwrite:
