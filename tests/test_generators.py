@@ -93,3 +93,37 @@ def test_recursive_items_required_by_min_items_are_an_error() -> None:
         SchemaDataGenerator(schema).generate()
     with pytest.raises(ValueError, match="no finite instance"):
         SchemaDataGenerator(schema).generate_maximal()
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"gt": 0, "lt": 1},
+        {"gt": 0.5, "lt": 1.5},
+        {"gt": 0, "lt": 0.5},
+        {"gt": 0, "le": 0.5},
+        {"ge": 0.2, "lt": 0.5},
+        {"ge": 0.2, "le": 0.5},
+        {"ge": 0.5, "le": 0.5},
+        {"ge": 0, "le": 1.5},
+        {"gt": -1, "lt": 0.5},
+        {"gt": 0, "lt": 2},
+        {"gt": 0.5},
+        {"lt": 0.5},
+    ],
+)
+def test_floats_are_in_range(limits: dict[str, float]) -> None:
+    adapter: TypeAdapter[float] = TypeAdapter(Annotated[float, Field(**limits)])  # ty: ignore[invalid-argument-type]
+    schema = adapter.json_schema()
+    adapter.validate_python(SchemaDataGenerator(schema).generate_maximal())
+    for seed in range(5):
+        value = SchemaDataGenerator(schema, seed=seed).generate()
+        assert isinstance(value, float)
+        adapter.validate_python(value)
+
+
+def test_floats_with_wide_limits_are_like_integers() -> None:
+    schema = {"type": "number", "minimum": 1, "maximum": 3}
+    values = [SchemaDataGenerator(schema, seed=seed).generate() for seed in range(4)]
+    assert values == [1, 2, 3, 1]
+    assert SchemaDataGenerator(schema).generate_maximal() == 3  # noqa: PLR2004

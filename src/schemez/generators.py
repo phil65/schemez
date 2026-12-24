@@ -4,6 +4,7 @@ Based on code from pydantic-ais TestModel, credits to them.
 """
 
 from datetime import date, timedelta
+import math
 import re
 import string
 from typing import Any
@@ -121,7 +122,7 @@ class SchemaDataGenerator:
             case "integer":
                 return _int_gen(schema, seed=self.seed)
             case "number":
-                return float(_int_gen(schema, seed=self.seed))
+                return _float_gen(schema, seed=self.seed)
             case "boolean":
                 return _bool_gen(seed=self.seed)
             case "array":
@@ -165,7 +166,7 @@ class SchemaDataGenerator:
             case "integer":
                 return _int_gen_maximal(schema)
             case "number":
-                return float(_int_gen_maximal(schema))
+                return _float_gen(schema, maximal=True)
             case "boolean":
                 return True  # Always true for maximal
             case "array":
@@ -399,6 +400,22 @@ def _int_gen(schema: dict[str, Any], seed: int = 0) -> int:
     if maximum is not None:
         return maximum - seed
     return seed
+
+
+def _float_gen(schema: dict[str, Any], seed: int = 0, *, maximal: bool = False) -> float:
+    """Generate a float: the same as for an integer, if the limits have room for that."""
+    low = schema.get("minimum", schema.get("exclusiveMinimum"))
+    high = schema.get("maximum", schema.get("exclusiveMaximum"))
+    if low is not None and high is not None:
+        # An exclusive limit is moved by 1, as for integers
+        minimum = low if "minimum" in schema else low + 1
+        maximum = high if "maximum" in schema else high - 1
+        if maximum < minimum:  # 0 < x < 1
+            return (low + high) / 2
+        if maximal:
+            return float(maximum)
+        return float(minimum + seed % (math.floor(maximum - minimum) + 1))
+    return float(_int_gen_maximal(schema) if maximal else _int_gen(schema, seed=seed))
 
 
 def _bool_gen(seed: int = 0) -> bool:
