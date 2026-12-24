@@ -1,15 +1,9 @@
 """BaseModel tools."""
 
+import copy
 import dataclasses
-from types import UnionType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    TypeAliasType,
-    Union,
-    get_args,
-    get_origin,
-)
+import inspect
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, create_model
 
@@ -23,19 +17,10 @@ if TYPE_CHECKING:
     from agentpool.common_types import AnyCallable
 
 
-def get_union_args(tp: Any) -> tuple[Any, ...]:
-    """Extract arguments of a Union type."""
-    if isinstance(tp, TypeAliasType):
-        tp = tp.__value__
-
-    origin = get_origin(tp)
-    if origin is Union or origin is UnionType:
-        return get_args(tp)
-    return ()
-
-
 def get_function_model(func: AnyCallable, *, name: str | None = None) -> type[Schema]:
     """Convert a function's signature to a Pydantic model.
+
+    `*args` and `**kwargs` have no field: a call without them is complete.
 
     Args:
         func: The function to convert (can be method)
@@ -63,20 +48,15 @@ def get_function_model(func: AnyCallable, *, name: str | None = None) -> type[Sc
         # Skip self/cls for methods
         if param_name in {"self", "cls"}:
             continue
-
-        type_hint = hints.get(param_name, Any)
-
-        # Handle unions (including Optional)
-        if union_args := get_union_args(type_hint):  # noqa: SIM102
-            if len(union_args) == 2 and type(None) in union_args:  # noqa: PLR2004
-                type_hint = next(t for t in union_args if t is not type(None))
+        if param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
+            continue
 
         # Create field with defaults if available
         field = Field(
             default=... if param.default is param.empty else param.default,
             description=param_docs.get(param_name),  # TODO: Add docstring parsing
         )
-        fields[param_name] = (type_hint, field)
+        fields[param_name] = (hints.get(param_name, Any), field)
     func_name = get_object_name(func, "unknown")
     model_name = name or f"{func_name}Params"
     return create_model(model_name, **fields, __base__=Schema, __doc__=description)
@@ -105,9 +85,7 @@ def get_ctor_basemodel(cls: type) -> type[Schema]:
         # Create a new Schema-based model with the same fields
         fields: dict[str, Any] = {}
         for field_name, field_info in cls.model_fields.items():
-            field_type = field_info.annotation
-            field_default = field_info.default if field_info.default is not Ellipsis else ...
-            fields[field_name] = (field_type, field_default)
+            fields[field_name] = (field_info.annotation, copy.copy(field_info))
 
         return create_model(cls.__name__, **fields, __base__=Schema)
 
@@ -115,7 +93,15 @@ def get_ctor_basemodel(cls: type) -> type[Schema]:
         fields: dict[str, Any] = {}
         hints = get_resolved_hints(cls, include_extras=False)
         for field in dataclasses.fields(cls):
-            fields[field.name] = (hints[field.name], ...)
+            if not field.init:
+                continue
+            if field.default is not dataclasses.MISSING:
+                info = Field(default=field.default)
+            elif field.default_factory is not dataclasses.MISSING:
+                info = Field(default_factory=field.default_factory)
+            else:
+                info = Field()
+            fields[field.name] = (hints[field.name], info)
         return create_model(cls.__name__, __base__=Schema, **fields)
     return get_function_model(cls.__init__, name=cls.__name__)
 
