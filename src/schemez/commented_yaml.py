@@ -4,6 +4,8 @@ import collections.abc
 from datetime import date
 from enum import Enum
 import re
+import sys
+import types
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Secret, SecretBytes, SecretStr
@@ -19,8 +21,9 @@ def to_yaml_data(value: Any) -> Any:  # noqa: PLR0911
 
     PyYAML writes other types (enums, tuples, paths, UUIDs, ...) with `!!python/...` tags,
     which only its unsafe loader accepts. They become what pydantic validates back to the
-    same value: the value of an enum, a list for a tuple, the text of a path. Secrets are
-    written in plain text. Objects without such a form are returned as they are.
+    same value: the value of an enum, a list for a tuple, the text of a path, the import path
+    of a class or function. Secrets are written in plain text. Objects without such a form
+    are returned as they are.
     """
     match value:
         case None | bool() | date():  # date: also datetime
@@ -45,10 +48,20 @@ def to_yaml_data(value: Any) -> Any:  # noqa: PLR0911
             return set(items) if hashable else items
         case collections.abc.Sequence():
             return [to_yaml_data(v) for v in value]
+        case type() | types.FunctionType() | types.BuiltinFunctionType():
+            return _import_path(value) or value
     try:
         return to_jsonable_python(value)
     except PydanticSerializationError:
         return value
+
+
+def _import_path(obj: Any) -> str | None:
+    """The path of a class or function in a module, as a pydantic `ImportString` takes it."""
+    module = sys.modules.get(obj.__module__)
+    if getattr(module, obj.__name__, None) is obj:
+        return f"{obj.__module__}.{obj.__name__}"
+    return None  # a lambda, a method, a local function
 
 
 def _to_yaml_key(key: Any) -> Any:

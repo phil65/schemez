@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from ipaddress import IPv4Address
+import json
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -12,6 +13,7 @@ from uuid import UUID
 from pydantic import (
     ByteSize,
     HttpUrl,
+    ImportString,
     Secret,
     SecretBytes,
     SecretStr,
@@ -52,6 +54,7 @@ CASES: list[tuple[Any, Any]] = [
     (list[Path], [Path("a"), Path("b")]),
     (dict[str, tuple[Color, Path]], {"x": (Color.RED, Path("a"))}),
     (dict[Color, int], {Color.RED: 1}),
+    (list[ImportString], [Decimal, Color, json.dumps]),
     (dict[int, str], {1: "a"}),
     (set[Color], {Color.RED}),
     (set[tuple[int, int]], {(1, 2)}),
