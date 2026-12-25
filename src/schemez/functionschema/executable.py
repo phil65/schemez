@@ -110,7 +110,8 @@ class ExecutableFunction[T_co]:
         match self.function_type:
             case "sync":
                 result = func(*args, **kwargs)
-                return await result if inspect.isawaitable(result) else result
+                # Not a task or future: a sync function returns it on purpose
+                return await result if inspect.iscoroutine(result) else result
             case "async":
                 return await func(*args, **kwargs)
             case "sync_generator":
@@ -144,7 +145,7 @@ class ExecutableFunction[T_co]:
                     yield x
             case "sync":
                 result = func(*args, **kwargs)
-                yield await result if inspect.isawaitable(result) else result
+                yield await result if inspect.iscoroutine(result) else result
             case "async":
                 yield await func(*args, **kwargs)
             case _ as unreachable:

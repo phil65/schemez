@@ -120,3 +120,15 @@ async def test_executable_of_a_bound_function() -> None:
     exe = create_executable(BoundFunction(_add, y=2))
     assert exe.function_type == "async"
     assert await exe.arun(1) == 3  # noqa: PLR2004
+
+
+async def test_task_returned_by_a_sync_function_is_not_awaited() -> None:
+    """It's the handle of work the function started."""
+
+    def start() -> asyncio.Task[str]:
+        return asyncio.create_task(asyncio.sleep(0, "done"))
+
+    exe = create_executable(start)
+    tasks: list[Any] = [await exe.arun(), *[x async for x in exe.astream()]]
+    assert [isinstance(task, asyncio.Task) for task in tasks] == [True, True]
+    assert await asyncio.gather(*tasks) == ["done", "done"]
