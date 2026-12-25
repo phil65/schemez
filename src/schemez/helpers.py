@@ -11,12 +11,45 @@ import typing
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 from urllib.request import urlopen
 
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 from pydantic_core import to_json
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Iterator
+
+
+def drop_none_defaults(data: Any, value: Any) -> Any:
+    """A dump without the fields that are None by default, also those of nested models.
+
+    Any other None is kept, it would come back as something else.
+
+    Args:
+        data: The dump of the value (`model_dump()`)
+        value: What was dumped
+    """
+    match value, data:
+        case RootModel(), _:
+            return drop_none_defaults(data, value.root)
+        case BaseModel(), dict():
+            result = dict(data)
+            for name, field in type(value).model_fields.items():
+                key = name if name in data else field.serialization_alias
+                if key not in data:
+                    continue
+                if data[key] is None and field.default is None:
+                    del result[key]
+                else:
+                    result[key] = drop_none_defaults(data[key], getattr(value, name))
+            return result
+        case dict(), dict():
+            return {
+                k: drop_none_defaults(v, value[k]) if k in value else v for k, v in data.items()
+            }
+        case (list() | tuple(), list() | tuple()) if len(value) == len(data):
+            items = [drop_none_defaults(d, v) for d, v in zip(data, value, strict=True)]
+            return items if isinstance(data, list) else tuple(items)
+    return data
 
 
 def jsonschema_to_code(

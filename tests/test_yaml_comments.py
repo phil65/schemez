@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 import pytest
 
 from schemez.schema import Schema
@@ -383,3 +383,32 @@ def test_saved_none_is_not_replaced_by_the_default(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
     config.save(path)
     assert Config.from_yaml(path.read_text("utf-8")) == config
+
+
+def test_saved_file_has_no_null_for_a_default_of_none(tmp_path: Path) -> None:
+    """Such a line says nothing, and doesn't load if the annotation is without None."""
+
+    class Item(BaseModel):
+        name: str = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        size: int | None = Field(default=1, alias="itemSize")
+
+        model_config = ConfigDict(serialize_by_alias=True)
+
+    class Config(Schema):
+        note: str = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        item: Item = Field(default_factory=Item)
+        items: list[Item]
+        by_name: dict[str, Item | None]
+        pair: tuple[int | None, Item]
+
+    item = Item(itemSize=None)
+    config = Config(items=[item], by_name={"a": item, "b": None}, pair=(None, item))
+    path = tmp_path / "config.yaml"
+    config.save(path)
+    text = path.read_text("utf-8")
+    assert "note" not in text
+    assert "name:" not in text.replace("by_name:", "")
+    loaded = Config.from_yaml(text)
+    assert loaded.by_name == {"a": item, "b": None}
+    assert loaded.items == [item]
+    assert loaded.pair == (None, item)
