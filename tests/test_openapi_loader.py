@@ -135,6 +135,25 @@ def test_request_body_with_all_of() -> None:
     assert {p["in"] for p in params} == {"body"}
 
 
+_NAMED = {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"properties": None}, {}),
+        ({"allOf": [_NAMED, {"properties": None}]}, {"name": True}),
+        ({"properties": None, "required": True, "allOf": [_NAMED]}, {"name": True}),
+        ({"properties": {"owner": {"required": True, "allOf": [_NAMED]}}}, {"owner": False}),
+    ],
+)
+def test_mistakes_in_a_request_body(schema: dict[str, Any], expected: dict[str, bool]) -> None:
+    """An empty `properties:` or `required: true` must not make the whole spec fail."""
+    params = _body_params(schema)
+    assert {p["name"]: p["required"] for p in params} == expected
+    assert all(p["schema"]["type"] in {"string", "object"} for p in params)
+
+
 @pytest.mark.parametrize(
     "schema",
     [

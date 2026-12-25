@@ -84,7 +84,7 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 and isinstance(json_schema, dict)
             ):
                 json_schema = _merge_all_of(json_schema)
-                if not (properties := json_schema.get("properties", {})):
+                if not (properties := json_schema.get("properties") or {}):
                     logger.warning(
                         "Only request bodies with properties are supported, %s has no body", op_id
                     )
@@ -114,11 +114,17 @@ def _merge_all_of(schema: dict[str, Any]) -> dict[str, Any]:
     """The schema with the parts of its `allOf` merged, without unresolved refs."""
     if not isinstance(parts := schema.get("allOf"), list):
         return schema
-    result = {k: v for k, v in schema.items() if k != "allOf"}
+    result = _mergeable({k: v for k, v in schema.items() if k != "allOf"})
     for part in parts:
         if isinstance(part, dict) and "$ref" not in part:
-            result = merge_schemas(result, _merge_all_of(part))
+            result = merge_schemas(result, _mergeable(_merge_all_of(part)))
     return result
+
+
+def _mergeable(schema: dict[str, Any]) -> dict[str, Any]:
+    """Without mistakes of hand-written specs: empty `properties:`, `required: true`."""
+    kinds = {"properties": dict, "required": list}
+    return {k: v for k, v in schema.items() if k not in kinds or isinstance(v, kinds[k])}
 
 
 def _usable_params(params: Any) -> list[dict[str, Any]]:
