@@ -5,7 +5,8 @@ import dataclasses
 import inspect
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic.fields import FieldInfo
 
 from schemez.docstrings import get_docstring_info
 from schemez.helpers import get_object_name
@@ -85,9 +86,9 @@ def get_ctor_basemodel(cls: type) -> type[Schema]:
         # Create a new Schema-based model with the same fields
         fields: dict[str, Any] = {}
         for field_name, field_info in cls.model_fields.items():
-            fields[field_name] = (field_info.annotation, copy.copy(field_info))
+            fields[field_name] = (field_info.annotation, _constructor_field(field_info))
 
-        return create_model(cls.__name__, **fields, __base__=Schema)
+        return create_model(cls.__name__, **fields, __base__=_schema_base(cls.model_config))
 
     if dataclasses.is_dataclass(cls):
         fields: dict[str, Any] = {}
@@ -95,15 +96,39 @@ def get_ctor_basemodel(cls: type) -> type[Schema]:
         for field in dataclasses.fields(cls):
             if not field.init:
                 continue
-            if field.default is not dataclasses.MISSING:
+            if isinstance(field.default, FieldInfo):  # of a pydantic dataclass
+                info = _constructor_field(field.default)
+            elif field.default is not dataclasses.MISSING:
                 info = Field(default=field.default)
             elif field.default_factory is not dataclasses.MISSING:
                 info = Field(default_factory=field.default_factory)
             else:
                 info = Field()
             fields[field.name] = (hints[field.name], info)
-        return create_model(cls.__name__, __base__=Schema, **fields)
+        base = _schema_base(getattr(cls, "__pydantic_config__", ConfigDict()))
+        return create_model(cls.__name__, __base__=base, **fields)
     return get_function_model(cls.__init__, name=cls.__name__)
+
+
+def _constructor_field(info: FieldInfo) -> FieldInfo:
+    """A copy of a field that a dump of the model always has: it's an argument."""
+    info = copy.copy(info)
+    info.exclude = None
+    info.exclude_if = None
+    return info
+
+
+def _schema_base(config: ConfigDict) -> type[Schema]:
+    """`Schema` with the settings of a class that say whether fields go by name or alias."""
+    names = ("populate_by_name", "validate_by_name", "validate_by_alias")
+    settings = {name: config[name] for name in names if name in config}
+    if not settings:
+        return Schema
+
+    class NamedSchema(Schema):
+        model_config = ConfigDict(**settings)
+
+    return NamedSchema
 
 
 if __name__ == "__main__":

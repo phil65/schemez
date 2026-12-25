@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+import pydantic.dataclasses
 import pytest
 
 from schemez import Schema
@@ -63,3 +64,56 @@ def test_pydantic_model_keeps_its_fields() -> None:
     for wrong in ({"name": "a"}, {"name": "ab", "userId": 0}):
         with pytest.raises(ValidationError):
             model.model_validate(wrong)
+
+
+def test_pydantic_dataclass_keeps_its_fields() -> None:
+    @pydantic.dataclasses.dataclass
+    class Conf:
+        name: str
+        port: int = Field(default=5, description="The port")
+        tags: list[str] = Field(default_factory=lambda: ["a"])
+        cached: int = Field(default=0, init=False)
+        size: int = Field(gt=0, kw_only=True)
+
+    model = Schema.for_class_ctor(Conf)
+    schema = model.model_json_schema()
+    assert schema["required"] == ["name", "size"]
+    assert schema["properties"]["port"]["default"] == 5  # noqa: PLR2004
+    assert schema["properties"]["port"]["description"] == "The port"
+    data = model.model_validate({"name": "x", "size": 1}).model_dump()
+    assert data == {"name": "x", "port": 5, "tags": ["a"], "size": 1}
+    for wrong in ({"name": "x"}, {"name": "x", "size": 0}):
+        with pytest.raises(ValidationError, match="size"):
+            model.model_validate(wrong)
+
+
+def test_excluded_fields_are_dumped() -> None:
+    """The dump has the arguments of the constructor."""
+
+    class Conf(BaseModel):
+        key: str = Field(exclude=True)
+        note: str = Field(default="", exclude=True)
+        size: int = Field(default=1, exclude_if=lambda size: size == 0)
+
+    data = {"key": "k", "note": "n", "size": 0}
+    model = Schema.for_class_ctor(Conf)
+    assert model.model_validate(data).model_dump() == data
+    assert Conf.model_fields["note"].exclude
+
+
+def test_fields_go_by_name_as_in_the_original() -> None:
+    class Conf(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        user_id: int = Field(alias="userId")
+
+    @pydantic.dataclasses.dataclass(config=ConfigDict(validate_by_name=True))
+    class DataConf:
+        user_id: int = Field(alias="userId")
+
+    for cls in (Conf, DataConf):
+        model = Schema.for_class_ctor(cls)
+        for data in ({"user_id": 1}, {"userId": 1}):
+            assert model.model_validate(data).model_dump() == {"user_id": 1}
+        with pytest.raises(ValidationError, match="extra"):
+            model.model_validate({"user_id": 1, "other": 2})
