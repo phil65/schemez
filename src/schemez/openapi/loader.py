@@ -1,5 +1,6 @@
 """OpenAPI spec loading and parsing utilities."""
 
+import re
 from typing import TYPE_CHECKING, Any
 
 import anyenv
@@ -7,6 +8,7 @@ import httpx2
 from upath import UPath
 import yamling
 
+from schemez.helpers import unique_name
 from schemez.jsonschema_utils import merge_schemas
 from schemez.log import get_logger
 from schemez.openapi.resolver import resolve_openapi_refs
@@ -67,21 +69,24 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             # Generate operation ID if not provided
             op_id = operation.get("operationId")
             if not op_id:
-                op_id = f"{method}_{path.replace('/', '_').strip('_')}"
+                slug = re.sub(r"[^A-Za-z0-9_-]+", "_", path).strip("_")
+                base_id = f"{method}_{slug}" if slug else method
+                op_id = unique_name(base_id, operations)
 
             # Collect all parameters; an operation's own (same name and `in`) win
             own = _usable_params(operation.get("parameters"))
             overridden = {(p.get("name"), p.get("in")) for p in own}
-            params = [p for p in path_params if (p.get("name"), p.get("in")) not in overridden]
-            params += own
+            raw_params = [p for p in path_params if (p.get("name"), p.get("in")) not in overridden]
+            raw_params += own
+            # Swagger 2 `in: body` parameters represent the entire request body, not a single key
+            params = [{**p, "raw_body": True} if p.get("in") == "body" else p for p in raw_params]
 
             # Handle request body
             if (
                 (request_body := operation.get("requestBody"))
                 and isinstance(request_body, dict)
-                and (content := request_body.get("content", {}))
-                and (json_schema := content.get("application/json", {}).get("schema"))
-                and isinstance(json_schema, dict)
+                and isinstance(content := request_body.get("content"), dict)
+                and (json_schema := _find_body_schema(content))
             ):
                 json_schema = _merge_all_of(json_schema)
                 if not (properties := json_schema.get("properties") or {}):
@@ -89,8 +94,10 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
                         "Only request bodies with properties are supported, %s has no body", op_id
                     )
                 for name, prop in properties.items():
-                    if isinstance(prop, dict) and "$ref" not in prop:
+                    if isinstance(prop, dict):
                         schema = _merge_all_of(prop)
+                        if schema.get("readOnly"):
+                            continue
                         params.append({
                             "name": name,
                             "in": "body",
@@ -102,12 +109,41 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             operations[op_id] = {
                 "method": method,
                 "path": path,
-                "description": operation.get("description", ""),
+                "description": operation.get("description") or operation.get("summary") or "",
                 "parameters": params,
                 "responses": operation.get("responses", {}),
             }
 
     return operations
+
+
+def _find_body_schema(content: dict[str, Any]) -> dict[str, Any] | None:
+    """Pick the request body schema from a `requestBody.content` mapping."""
+    ranked: list[tuple[int, dict[str, Any]]] = []
+    for raw_media_type, media_obj in content.items():
+        if not isinstance(media_obj, dict):
+            continue
+        schema = media_obj.get("schema")
+        if not isinstance(schema, dict):
+            continue
+        media_type = raw_media_type.split(";", 1)[0].strip().lower()
+        if raw_media_type == "application/json":
+            rank = 0
+        elif media_type == "application/json":
+            rank = 1
+        elif media_type.startswith("application/") and media_type.endswith("+json"):
+            rank = 2
+        elif media_type == "*/*":
+            rank = 3
+        elif media_type in {"application/x-www-form-urlencoded", "multipart/form-data"}:
+            rank = 4
+        else:
+            continue
+        ranked.append((rank, schema))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda pair: pair[0])
+    return ranked[0][1]
 
 
 def _merge_all_of(schema: dict[str, Any]) -> dict[str, Any]:

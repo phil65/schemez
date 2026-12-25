@@ -92,3 +92,33 @@ def test_shared_ref_resolved_once() -> None:
     resolved = resolve_openapi_refs(spec, "http://example.invalid/api.json")
     assert resolved["x"][0] is resolved["x"][1]
     assert resolved["x"][0] == {"properties": {"a": {"type": "string"}}}
+
+
+def test_mutually_recursive_clique_resolves_in_linear_time() -> None:
+    """Mutually recursive schemas are memoized instead of expanding exponentially."""
+    n = 12
+    schemas = {
+        f"S{i}": {"properties": {f"p{j}": {"$ref": f"#/components/schemas/S{j}"} for j in range(n)}}
+        for i in range(n)
+    }
+    resolved = resolve_openapi_refs({"components": {"schemas": schemas}}, "file:///spec.json")
+    assert set(resolved["components"]["schemas"]) == set(schemas)
+
+
+def test_percent_encoded_json_pointer_ref() -> None:
+    """URI-encoded characters like `%7B` / `%7D` / `%20` in `$ref` pointers resolve."""
+    param = {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}
+    spec = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/users/{id}": {"get": {"parameters": [param], "responses": {}}},
+            "/users/{id}/posts": {
+                "get": {
+                    "parameters": [{"$ref": "#/paths/~1users~1%7Bid%7D/get/parameters/0"}],
+                    "responses": {},
+                }
+            },
+        },
+    }
+    resolved = resolve_openapi_refs(spec, "file:///spec.json")
+    assert resolved["paths"]["/users/{id}/posts"]["get"]["parameters"] == [param]

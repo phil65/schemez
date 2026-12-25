@@ -167,3 +167,58 @@ def test_unsupported_request_body_is_logged(
 ) -> None:
     assert _body_params(schema) == []
     assert "add_pet has no body" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/json",
+        "application/json; charset=utf-8",
+        "application/merge-patch+json",
+        "*/*",
+        "application/x-www-form-urlencoded",
+    ],
+)
+def test_request_body_accepts_non_exact_json_and_form_media_types(content_type: str) -> None:
+    pet = {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+    paths = {
+        "/pets": {
+            "post": {
+                "operationId": "add_pet",
+                "requestBody": {"content": {content_type: {"schema": pet}}},
+                "responses": {},
+            }
+        }
+    }
+    params = parse_operations(paths)["add_pet"]["parameters"]
+    assert [p["name"] for p in params] == ["name"]
+
+
+def test_readonly_body_fields_are_excluded_and_summary_is_fallback_description() -> None:
+    schema = {
+        "type": "object",
+        "required": ["id", "name"],
+        "properties": {
+            "id": {"type": "integer", "readOnly": True},
+            "name": {"type": "string"},
+        },
+    }
+    paths = {
+        "/pets": {
+            "post": {
+                "operationId": "add_pet",
+                "summary": "Add a pet",
+                "requestBody": {"content": {"application/json": {"schema": schema}}},
+                "responses": {},
+            }
+        }
+    }
+    config = parse_operations(paths)["add_pet"]
+    assert config["description"] == "Add a pet"
+    assert [p["name"] for p in config["parameters"]] == ["name"]
+
+
+def test_generated_operation_ids_are_sanitized_and_unique() -> None:
+    plain = {"get": {"responses": {}}}
+    ops = parse_operations({"/a/b": plain, "/a_b": plain, "/users/{id}": plain})
+    assert list(ops) == ["get_a_b", "get_a_b_2", "get_users_id"]
