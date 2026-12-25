@@ -8,6 +8,7 @@ import upath
 
 from schemez.generators import SchemaDataGenerator
 from schemez.helpers import (
+    drop_none_defaults,
     iter_submodel_types as _iter_submodel_types,
     iter_submodels as _iter_submodels,
     model_to_python_code,
@@ -355,6 +356,8 @@ class Schema(BaseModel):
     def save(self, path: JoinablePathLike, overwrite: bool = False) -> None:
         """Save configuration to a YAML file.
 
+        A field that is None is written, unless None is its default.
+
         Args:
             path: Path to save the configuration to
             overwrite: Whether to overwrite an existing file
@@ -363,7 +366,10 @@ class Schema(BaseModel):
             OSError: If file cannot be written
             ValueError: If path is invalid
         """
-        yaml_str = self.model_dump_yaml()
+        import yamling
+
+        data = drop_none_defaults(self.model_dump(), self)
+        yaml_str = yamling.dump_yaml(data, default_flow_style=None, allow_unicode=True)
         try:
             file_path = upath.UPath(path)
             if file_path.exists() and not overwrite:

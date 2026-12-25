@@ -162,17 +162,41 @@ def create_yaml_description(
     return "\n".join(commented_lines)
 
 
+def _values_over_lines(yaml_lines: list[str]) -> dict[int, int]:
+    """Strings and flow collections that go over several lines: first to last line number."""
+    import yaml
+
+    text = "\n".join(yaml_lines)
+    values: dict[int, int] = {}
+    nodes = [yaml.compose(text, Loader=yaml.SafeLoader)]
+    while nodes:
+        node = nodes.pop()
+        # Not True for block collections (False or None): their parts are looked at
+        if isinstance(node, yaml.CollectionNode) and not node.flow_style:
+            for item in node.value:  # nodes, or pairs of key and value
+                nodes += item if isinstance(item, tuple) else [item]
+        elif node.start_mark.line != node.end_mark.line:
+            # Not the `line` of the marks: YAML has other line breaks than "\n", too
+            marks = (node.start_mark, node.end_mark)
+            first, last = (text.count("\n", 0, mark.index) for mark in marks)
+            values[first] = last
+    return values
+
+
 def process_yaml_lines(
     yaml_lines: list[str],
     schema: dict[str, Any],
     as_listitem: bool = True,
     wrapped_in: str | None = None,
 ) -> list[str]:
-    """Add comments to YAML lines based on schema descriptions."""
+    """Add comments to YAML lines based on schema descriptions.
+
+    The comment is behind the value, or above the key if the value goes on in the next line.
+    """
     result: list[str] = []
     path_stack: list[str] = []
-    in_multiline_string = False
-    multiline_quote_char = None
+    values_over_lines = _values_over_lines(yaml_lines)
+    last_line_of_value = -1
 
     # Determine the base indent level for root model fields based on wrapping options
     base_indent = 0
@@ -181,36 +205,14 @@ def process_yaml_lines(
     if as_listitem:
         base_indent += 1
 
-    for line in yaml_lines:
+    for i, line in enumerate(yaml_lines):
         original_line = line
-        stripped = line.lstrip()
-        indent_level = (len(line) - len(stripped)) // 2
-
-        # Check if we're entering or exiting a multi-line quoted string
-        if not in_multiline_string:
-            # Check if line starts a multi-line quoted string (ends with opening quote)
-            if ":" in stripped and not stripped.startswith("#"):
-                field_match = re.match(r"^([^:]+):\s*(.*)$", stripped)
-                if field_match:
-                    _field_name, value_part = field_match.groups()
-                    # Check if value starts with a quote but doesn't end with matching quote
-                    if value_part.startswith("'") and not (
-                        len(value_part) > 1 and value_part.endswith("'")
-                    ):
-                        in_multiline_string = True
-                        multiline_quote_char = "'"
-                    elif value_part.startswith('"') and not (
-                        len(value_part) > 1 and value_part.endswith('"')
-                    ):
-                        in_multiline_string = True
-                        multiline_quote_char = '"'
-        else:
-            # Check if this line ends the multi-line string
-            if multiline_quote_char and stripped.endswith(multiline_quote_char):
-                in_multiline_string = False
-                multiline_quote_char = None
+        if i <= last_line_of_value:
             result.append(original_line)
             continue
+        last_line_of_value = values_over_lines.get(i, -1)
+        stripped = line.lstrip()
+        indent_level = (len(line) - len(stripped)) // 2
 
         # Check if this is a list item start
         if stripped.startswith("- "):
@@ -239,7 +241,9 @@ def process_yaml_lines(
                 field_schema = find_schema_for_path(schema, path_stack)
                 if field_schema:
                     desc = get_description(field_schema)
-                    if desc:
+                    if desc and i in values_over_lines:
+                        result.append(f"{line[: -len(stripped)]}# {desc}")
+                    elif desc:
                         result.append(f"{line}  # {desc}")
                         continue
 
