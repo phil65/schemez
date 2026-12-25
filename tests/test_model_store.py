@@ -1,7 +1,7 @@
 """Tests for ModelStore."""
 
 import asyncio
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 import json
@@ -10,6 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -504,3 +505,131 @@ async def test_failed_insert_leaves_nothing_behind(monkeypatch: pytest.MonkeyPat
         monkeypatch.setattr(conn, "commit", commit)
         await store.insert(SimpleModel(name="kept", age=1))
         assert [user.name for user in await store.all()] == ["kept"]
+
+
+async def test_model_with_id_field_and_legacy_id_pk_compat(tmp_path: Path) -> None:
+    import aiosqlite
+
+    class UserWithId(BaseModel):
+        id: int
+        name: str
+
+    class UpperId(BaseModel):
+        ID: str
+        name: str
+
+    async with ModelStore(UserWithId) as store:
+        row_id = await store.insert(UserWithId(id=42, name="Alice"))
+        assert await store.get(row_id) == UserWithId(id=42, name="Alice")
+        assert await store.query(id=42) == [UserWithId(id=42, name="Alice")]
+        assert await store.delete(row_id) is True
+
+    async with ModelStore(UpperId) as store:
+        row_id = await store.insert(UpperId(ID="abc", name="Bob"))
+        assert await store.get(row_id) == UpperId(ID="abc", name="Bob")
+
+    # Legacy DB created with `id INTEGER PRIMARY KEY AUTOINCREMENT` still works
+    legacy_db = tmp_path / "legacy.db"
+    async with aiosqlite.connect(legacy_db) as conn:
+        await conn.execute(
+            'CREATE TABLE "simplemodel" '
+            '(id INTEGER PRIMARY KEY AUTOINCREMENT, "name" TEXT NOT NULL, "age" INTEGER NOT NULL)'
+        )
+        await conn.execute('INSERT INTO "simplemodel" ("name", "age") VALUES (?, ?)', ("Old", 50))
+        await conn.commit()
+
+    async with ModelStore(SimpleModel, legacy_db) as store:
+        assert await store.get(1) == SimpleModel(name="Old", age=50)
+        assert await store.delete(1) is True
+        assert await store.count() == 0
+
+
+async def test_open_reads_datetime_aware_datetime_and_aliased_models(tmp_path: Path) -> None:
+    pytest.importorskip("oxmodel")
+
+    class Event(BaseModel):
+        at: datetime
+
+    class AwareEvent(BaseModel):
+        at: AwareDatetime
+
+    class AliasedUser(BaseModel):
+        user_name: str = Field(alias="userName")
+
+    class Team(BaseModel):
+        lead: AliasedUser
+
+    user = AliasedUser(userName="phil")
+    cases: list[tuple[BaseModel, dict[str, Any]]] = [
+        (Event(at=datetime(2026, 1, 1, tzinfo=UTC)), {"at": datetime(2026, 1, 1, tzinfo=UTC)}),
+        (Event(at=datetime(2026, 1, 1, 12, 0)), {"at": datetime(2026, 1, 1, 12, 0)}),
+        (
+            AwareEvent(at=datetime(2026, 1, 1, tzinfo=UTC)),
+            {"at": datetime(2026, 1, 1, tzinfo=UTC)},
+        ),
+        (user, {"user_name": "phil"}),
+        (Team(lead=user), {"lead": {"user_name": "phil"}}),
+    ]
+    for i, (item, expected) in enumerate(cases):
+        path = tmp_path / f"case_{i}.db"
+        async with ModelStore(type(item), path) as store:
+            await store.insert(item)
+        async with await ModelStore.open(path) as store:
+            rows = await store.all()
+            assert [r.model_dump() for r in rows] == [expected]
+
+
+async def test_nested_model_with_secret_is_refused() -> None:
+    class Account(BaseModel):
+        login: Login
+
+    async with ModelStore(Account) as store:
+        with pytest.raises(TypeError, match="Can't store a SecretStr"):
+            await store.insert(Account(login=Login(user="alice", password=SecretStr("secret"))))
+        assert await store.count() == 0
+
+
+type _MaybeInt = int | None
+
+
+async def test_schema_migration_multiple_tables_and_any_alias_nullability(tmp_path: Path) -> None:
+    pytest.importorskip("oxmodel")
+
+    old_note = create_model("Note", title=str)
+    new_note = create_model("Note", title=str, tag=(str, "none"))
+    req_note = create_model("Note", title=str, tag=(str, ...))
+    other = create_model("Other", n=int)
+    loose = create_model("Loose", data=Any, maybe=_MaybeInt)
+
+    path = tmp_path / "notes.db"
+    async with ModelStore(old_note, path) as store:
+        await store.insert(old_note(title="a"))
+    async with ModelStore(other, path) as store:
+        await store.insert(other(n=7))
+
+    # Earlier table remains accessible via table_name
+    async with await ModelStore.open(path, table_name="note") as store:
+        assert store.model_type.__name__ == "Note"
+        assert [r.model_dump() for r in await store.all()] == [{"title": "a"}]
+
+    # Adding a required column raises before overwriting the stored schema
+    with pytest.raises(ValueError, match="missing required column 'tag'"):
+        async with ModelStore(req_note, path):
+            pass
+    async with await ModelStore.open(path, table_name="note") as store:
+        assert [r.model_dump() for r in await store.all()] == [{"title": "a"}]
+
+    # Adding a column with a default migrates the existing table cleanly
+    async with ModelStore(new_note, path) as store:
+        assert [r.model_dump() for r in await store.all()] == [{"title": "a", "tag": "none"}]
+        await store.insert(new_note(title="b", tag="work"))
+    async with await ModelStore.open(path, table_name="note") as store:
+        assert [r.model_dump() for r in await store.all()] == [
+            {"title": "a", "tag": "none"},
+            {"title": "b", "tag": "work"},
+        ]
+
+    # None in Any and TypeAliasType of X | None
+    async with ModelStore(loose) as store:
+        rid = await store.insert(loose(data=None, maybe=None))
+        assert (await store.get(rid)).model_dump() == {"data": None, "maybe": None}
