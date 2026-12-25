@@ -30,10 +30,49 @@ HTTP_IMPORTS = '''"""Generated HTTP tool client code."""
 
 from __future__ import annotations
 
+import json
 from pydantic import BaseModel, Field
 import typing
 from typing import Any, Literal
 import httpx2
+
+
+def _encode_query_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Encode query parameters for HTTP GET tool routes (JSON-encoding dicts/models)."""
+    encoded: dict[str, Any] = {}
+    for key, value in params.items():
+        if value is None:
+            continue
+        if isinstance(value, BaseModel):
+            encoded[key] = value.model_dump_json(by_alias=True)
+        elif isinstance(value, dict):
+            encoded[key] = json.dumps(value, default=str)
+        elif isinstance(value, list):
+            encoded[key] = [
+                item.model_dump_json(by_alias=True)
+                if isinstance(item, BaseModel)
+                else json.dumps(item, default=str)
+                if isinstance(item, (dict, list))
+                else item
+                for item in value
+            ]
+        else:
+            encoded[key] = value
+    return encoded
+
+
+def _raise_for_tool_error(response: httpx2.Response) -> None:
+    """Raise HTTPStatusError with the response body/detail included in the message."""
+    if response.is_error:
+        detail = response.text
+        try:
+            body = response.json()
+            if isinstance(body, dict) and "detail" in body:
+                detail = str(body["detail"])
+        except Exception:  # noqa: BLE001
+            pass
+        msg = f"Tool error ({response.status_code}): {detail}"
+        raise httpx2.HTTPStatusError(msg, request=response.request, response=response)
 
 '''
 
@@ -330,28 +369,35 @@ async def {fn_name}(input: {input_class_name}) -> Any:
     Returns:
         Result from the MCP server
     """
-    result = await call_mcp_tool("{base_url}", "{generator.name}", input.model_dump())
+    payload = input.model_dump(mode="json", by_alias=True, exclude_none=True)
+    result = await call_mcp_tool("{base_url}", "{generator.name}", payload)
     return result
 '''
                 else:
                     http_method = f'''
-async def {fn_name}(input: {input_class_name}) -> str:
+async def {fn_name}(input: {input_class_name}) -> Any:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Args:
         input: Function parameters
 
     Returns:
-        String response from the tool server
+        Result from the tool server
     """
+    raw = (
+        input.model_dump(mode="json", by_alias=True, exclude_none=True)
+        if hasattr(input, "model_dump")
+        else {{}}
+    )
     async with httpx2.AsyncClient() as client:
         response = await client.get(
             "{base_url}{path_prefix}/{generator.name}",
-            params=input.model_dump() if hasattr(input, 'model_dump') else {{}},
+            params=_encode_query_params(raw),
             timeout=30.0
         )
-        response.raise_for_status()
-        return response.text
+        _raise_for_tool_error(response)
+        result = response.json()
+        return result.get("result", response.text) if isinstance(result, dict) else result
 '''
             elif client_type == "fastmcp":
                 http_method = f'''
@@ -366,19 +412,20 @@ async def {fn_name}() -> Any:
 '''
             else:
                 http_method = f'''
-async def {fn_name}() -> str:
+async def {fn_name}() -> Any:
     """{generator.schema.description or f"Call {generator.name} tool"}
 
     Returns:
-        String response from the tool server
+        Result from the tool server
     """
     async with httpx2.AsyncClient() as client:
         response = await client.get(
             "{base_url}{path_prefix}/{generator.name}",
             timeout=30.0
         )
-        response.raise_for_status()
-        return response.text
+        _raise_for_tool_error(response)
+        result = response.json()
+        return result.get("result", response.text) if isinstance(result, dict) else result
 '''
             http_methods_parts.append(http_method)
             # Generate clean method with natural signature
@@ -403,8 +450,7 @@ async def {signature_str}:
     """{generator.schema.description or f"Call {generator.name} tool"}"""
     # Build parameters dict
     params = {{{", ".join(f'"{name}": {name}' for name in param_names)}}}
-    # Remove None values
-    clean_params = {{k: v for k, v in params.items() if v is not None}}
+    clean_params = _encode_query_params(params)
 
     async with httpx2.AsyncClient() as client:
         response = await client.get(
@@ -412,10 +458,10 @@ async def {signature_str}:
             params=clean_params,
             timeout=30.0
         )
-        response.raise_for_status()
+        _raise_for_tool_error(response)
         # Parse JSON response and return the result
         result = response.json()
-        return result.get("result", response.text)
+        return result.get("result", response.text) if isinstance(result, dict) else result
 '''
             clean_methods_parts.append(clean_method)
             # Generate model-based stub
@@ -491,6 +537,7 @@ async def {signature_str}:
         server_configs: dict[str, str],
         args_format: ArgsFormat = "explicit",
         output_type: OutputType = "implementation",
+        server_name: str | None = None,
     ) -> str:
         """Generate complete FastMCP client code with tools.
 
@@ -500,16 +547,36 @@ async def {signature_str}:
                            e.g., {"github": "sse://localhost:8080/github"}
             args_format: Format for function arguments
             output_type: Type of output to generate
+            server_name: Target server key in `server_configs` (required if multiple servers)
 
         Returns:
             Complete FastMCP client code
+
+        Raises:
+            ValueError: If `server_configs` is empty, ambiguous, or `server_name` is unknown
         """
+        if not server_configs:
+            msg = "server_configs must contain at least one server"
+            raise ValueError(msg)
+        if server_name is None:
+            if len(server_configs) != 1:
+                msg = "server_name is required when server_configs has multiple servers"
+                raise ValueError(msg)
+            target_server = next(iter(server_configs))
+        elif server_name in server_configs:
+            target_server = server_name
+        else:
+            msg = f"Unknown server_name {server_name!r}; expected one of {list(server_configs)}"
+            raise ValueError(msg)
+
         # Generate structured code with FastMCP client type
-        structured = self.generate_structured_code(client_type="fastmcp")
+        structured = self.generate_structured_code(base_url=target_server, client_type="fastmcp")
         # Get FastMCP client code
         mcp_client_code = self.get_fastmcp_client_code(server_configs)
-        # Get the appropriate client code based on format/type
-        tools_code = structured.get_client_code(args_format, output_type, client_type="fastmcp")
+        # Get the appropriate client code without a duplicate header / future import
+        tools_code = strip_module_header(
+            structured.get_client_code(args_format, output_type, client_type="fastmcp")
+        )
         # Combine client and tools code
         return f"""{FASTMCP_IMPORTS}
 {mcp_client_code}

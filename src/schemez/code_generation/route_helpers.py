@@ -2,17 +2,21 @@
 
 import asyncio
 import inspect
+import json
 import keyword
 from types import NoneType
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 
+from pydantic import BaseModel, ValidationError
+
+from schemez.functionschema.helpers import determine_function_type
 from schemez.helpers import get_object_name
+from schemez.introspection import get_signature
 
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from pydantic import BaseModel
     from pydantic.fields import FieldInfo
 
 
@@ -33,7 +37,59 @@ def create_param_model(parameters_schema: dict[str, Any]) -> type[BaseModel] | N
     return oxmodel.load(parameters_schema, class_name="ToolInput", formats=False)
 
 
-_BUILTIN_TYPES: dict[Any, str] = {t: t.__name__ for t in (str, int, float, bool, list, dict)}
+_BUILTIN_TYPES: dict[Any, str] = {t: t.__name__ for t in (str, int, float, bool)}
+
+
+def _unwrap_optional(annotation: Any) -> Any:
+    """Strip `NoneType` from a single-type optional union (`T | None` -> `T`)."""
+    args = get_args(annotation)
+    if args and NoneType in args:
+        non_none = [arg for arg in args if arg is not NoneType]
+        if len(non_none) == 1:
+            return non_none[0]
+    return annotation
+
+
+def _is_list_annotation(annotation: Any) -> bool:
+    unwrapped = _unwrap_optional(annotation)
+    return unwrapped is list or get_origin(unwrapped) is list
+
+
+def _needs_json_decode(annotation: Any) -> bool:
+    """Whether a field expects a JSON object/model (or union containing one)."""
+    unwrapped = _unwrap_optional(annotation)
+    origin = get_origin(unwrapped)
+    if unwrapped is dict or origin is dict:
+        return True
+    if isinstance(unwrapped, type) and issubclass(unwrapped, BaseModel):
+        return True
+    return any(_needs_json_decode(arg) for arg in get_args(unwrapped) if arg is not NoneType)
+
+
+def _decode_query_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
+    """Decode JSON-encoded query values for dict, BaseModel, or list-of-objects fields."""
+    if value is None:
+        return None
+    unwrapped = _unwrap_optional(annotation)
+    if _is_list_annotation(unwrapped):
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                return value
+            return parsed if isinstance(parsed, list) else value
+        if isinstance(value, list):
+            item_args = get_args(unwrapped)
+            item_ann = item_args[0] if item_args else Any
+            if _needs_json_decode(item_ann) or _is_list_annotation(item_ann):
+                return [_decode_query_value(item, item_ann) for item in value]
+        return value
+    if isinstance(value, str) and _needs_json_decode(unwrapped):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
 
 
 def generate_func_code(model_fields: dict[str, FieldInfo]) -> str:
@@ -45,8 +101,10 @@ def generate_func_code(model_fields: dict[str, FieldInfo]) -> str:
     Returns:
         Generated function code as string
     """
-    route_params = []
+    required_params: list[str] = []
+    optional_params: list[str] = []
     kwargs = []
+    needs_query = False
     for field_name, field_info in model_fields.items():
         # The model calls a parameter `schema` `schema_`, with the real name as alias.
         name = field_info.alias or field_name
@@ -54,23 +112,43 @@ def generate_func_code(model_fields: dict[str, FieldInfo]) -> str:
             name = field_name
         kwargs.append(f'"{field_name}": {name}')
         # Only builtins resolve in the handler's namespace (enums, models: Any)
-        annotation = field_info.annotation
-        match [arg for arg in get_args(annotation) if arg is not NoneType]:
-            case [only] if NoneType in get_args(annotation):
-                annotation = only
-        type_name = _BUILTIN_TYPES.get(annotation, "Any")
-        if field_info.is_required():
-            route_params.append(f"{name}: {type_name}")
+        annotation = _unwrap_optional(field_info.annotation)
+        if _is_list_annotation(annotation):
+            needs_query = True
+            if field_info.is_required():
+                required_params.append(f"{name}: Annotated[list[Any], Query()]")
+            else:
+                optional_params.append(f"{name}: Annotated[list[Any] | None, Query()] = None")
         else:
-            route_params.append(f"{name}: {type_name} = None")
+            type_name = _BUILTIN_TYPES.get(annotation, "Any")
+            if field_info.is_required():
+                required_params.append(f"{name}: {type_name}")
+            else:
+                optional_params.append(f"{name}: {type_name} = None")
 
-    # Create function signature dynamically
-    param_str = ", ".join(route_params)
+    # Required params precede optional params so the signature is always valid Python
+    param_str = ", ".join([*required_params, *optional_params])
+    imports = "from typing import Annotated\nfrom fastapi import Query\n\n" if needs_query else ""
     return f"""
-async def dynamic_handler({param_str}) -> dict[str, Any]:
+{imports}async def dynamic_handler({param_str}) -> dict[str, Any]:
     kwargs = {{{", ".join(kwargs)}}}
     return await route_handler(**kwargs)
 """
+
+
+def _invoke_tool(tool_callable: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """Call `tool_callable`, passing positional-only arguments by position."""
+    kw_args = dict(kwargs)
+    try:
+        params = get_signature(tool_callable).parameters.values()
+    except TypeError, ValueError:
+        params = ()
+    pos_args = [
+        kw_args.pop(param.name)
+        for param in params
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY and param.name in kw_args
+    ]
+    return tool_callable(*pos_args, **kw_args)
 
 
 def create_route_handler(
@@ -88,14 +166,23 @@ def create_route_handler(
 
     async def route_handler(*args: Any, **kwargs: Any) -> dict[str, Any]:
         """Route handler for the tool."""
+        from fastapi import HTTPException
+
         if param_cls:
             model_fields = getattr(param_cls, "model_fields", {})
             filtered = {
-                k: v
+                k: _decode_query_value(v, model_fields[k].annotation) if k in model_fields else v
                 for k, v in kwargs.items()
                 if not (v is None and k in model_fields and not model_fields[k].is_required())
             }
-            params_instance = param_cls(**filtered)  # Parse and validate parameters
+            try:
+                if issubclass(param_cls, BaseModel):
+                    params_instance = param_cls.model_validate(filtered, by_name=True)
+                else:
+                    params_instance = param_cls(**filtered)
+            except ValidationError as e:
+                errors = e.errors(include_url=False, include_context=False)
+                raise HTTPException(status_code=422, detail=errors) from e
             dct = params_instance.model_dump()  # Convert to dict and remove None values
             clean_params = {k: v for k, v in dct.items() if v is not None}
             result = await _execute_tool_function(tool_callable, **clean_params)
@@ -116,18 +203,22 @@ async def _execute_tool_function(tool_callable: Callable[..., Any], **kwargs: An
     Returns:
         Tool execution result
     """
+    from fastapi import HTTPException
+
     try:
-        # Actually call the tool function
-        if inspect.iscoroutinefunction(tool_callable):
-            result = await tool_callable(**kwargs)
+        if determine_function_type(tool_callable) == "async":
+            result = await _invoke_tool(tool_callable, kwargs)
         else:
             # Run synchronous function in thread pool to avoid blocking
-            result = await asyncio.get_event_loop().run_in_executor(
-                None, lambda: tool_callable(**kwargs)
-            )
-    except Exception as e:  # noqa: BLE001
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, _invoke_tool, tool_callable, kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+    except HTTPException:
+        raise
+    except Exception as e:
         name = get_object_name(tool_callable, "unknown")
-        return f"Error executing {name}: {e!s}"
+        raise HTTPException(status_code=500, detail=f"Error executing {name}: {e!s}") from e
     else:
         return result
 
