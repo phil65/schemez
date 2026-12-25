@@ -1,8 +1,9 @@
 import inspect
+import re
 from typing import TYPE_CHECKING, Any
 
 from schemez.helpers import get_object_name, get_object_qualname
-from schemez.introspection import get_resolved_hints, get_signature
+from schemez.introspection import get_docstring, get_resolved_hints, get_signature
 
 
 if TYPE_CHECKING:
@@ -12,9 +13,11 @@ if TYPE_CHECKING:
 def _get_annotations(func: Callable[..., Any]) -> dict[str, Any]:
     """`func.__annotations__`, resolved leniently if they can't be evaluated as written."""
     try:
+        if hints := get_resolved_hints(func, include_extras=True):
+            return hints
         return dict(getattr(func, "__annotations__", {}))
     except Exception:  # noqa: BLE001  (e.g. NameError for TYPE_CHECKING-only names)
-        return get_resolved_hints(func)
+        return {}
 
 
 class BoundFunction[T]:
@@ -38,16 +41,16 @@ class BoundFunction[T]:
         self.func = func
         self.bound_kwargs = bound_kwargs
         self.__name__ = get_object_name(func, "unknown")
-        self.__module__ = func.__module__
+        self.__module__ = getattr(func, "__module__", __name__)
         self.__qualname__ = get_object_qualname(func, "unknown")
-        self.__doc__ = remove_kwargs_from_docstring(func.__doc__, self.bound_kwargs)
+        self.__doc__ = remove_kwargs_from_docstring(get_docstring(func), self.bound_kwargs)
         self.__annotations__ = self._update_annotations(_get_annotations(func))
+        self._orig_signature = get_signature(func)
         self.__signature__ = self._update_signature()
 
         # Verify all bound kwargs are valid parameters
-        sig = get_signature(func)
         for param in bound_kwargs:
-            if param not in sig.parameters:
+            if param not in self._orig_signature.parameters:
                 name = get_object_name(func, "unknown")
                 msg = f"Parameter {param!r} not found in signature of {name}"
                 raise ValueError(msg)
@@ -62,9 +65,40 @@ class BoundFunction[T]:
         Returns:
             The return value from the wrapped function
         """
-        # Combine bound parameters with provided parameters
-        all_kwargs = {**self.bound_kwargs, **kwargs}
-        return self.func(*args, **all_kwargs)
+        bound = self.__signature__.bind(*args, **kwargs)
+        merged = {**self.bound_kwargs, **bound.arguments}
+        var_pos_param = next(
+            (
+                p.name
+                for p in self._orig_signature.parameters.values()
+                if p.kind == inspect.Parameter.VAR_POSITIONAL
+            ),
+            None,
+        )
+        has_var_pos = bool(var_pos_param and bound.arguments.get(var_pos_param))
+        call_args: list[Any] = []
+        call_kwargs: dict[str, Any] = {}
+        for p in self._orig_signature.parameters.values():
+            if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                if p.name in merged:
+                    call_args.append(merged[p.name])
+            elif p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                if has_var_pos:
+                    if p.name in merged:
+                        call_args.append(merged[p.name])
+                    elif p.default is not inspect.Parameter.empty:
+                        call_args.append(p.default)
+                elif p.name in merged:
+                    call_kwargs[p.name] = merged[p.name]
+            elif p.kind == inspect.Parameter.VAR_POSITIONAL:
+                if p.name in bound.arguments:
+                    call_args.extend(bound.arguments[p.name])
+            elif p.kind == inspect.Parameter.KEYWORD_ONLY:
+                if p.name in merged:
+                    call_kwargs[p.name] = merged[p.name]
+            elif p.kind == inspect.Parameter.VAR_KEYWORD and p.name in bound.arguments:
+                call_kwargs.update(bound.arguments[p.name])
+        return self.func(*call_args, **call_kwargs)
 
     def _update_signature(self) -> inspect.Signature:
         """Create a new signature excluding bound parameters.
@@ -72,9 +106,12 @@ class BoundFunction[T]:
         Returns:
             Updated signature without bound parameters
         """
-        sig = get_signature(self.func)
-        params = [p for name, p in sig.parameters.items() if name not in self.bound_kwargs]
-        return sig.replace(parameters=params)
+        params = [
+            p
+            for name, p in self._orig_signature.parameters.items()
+            if name not in self.bound_kwargs
+        ]
+        return self._orig_signature.replace(parameters=params)
 
     def _update_annotations(self, annotations: dict[str, Any]) -> dict[str, Any]:
         """Remove bound parameters from annotations.
@@ -85,11 +122,7 @@ class BoundFunction[T]:
         Returns:
             Updated annotations dictionary
         """
-        return {
-            name: ann
-            for name, ann in annotations.items()
-            if name not in self.bound_kwargs and name != "return"
-        }
+        return {name: ann for name, ann in annotations.items() if name not in self.bound_kwargs}
 
 
 def remove_kwargs_from_docstring(docstring: str | None, kwargs: dict[str, Any]) -> str | None:
@@ -110,31 +143,30 @@ def remove_kwargs_from_docstring(docstring: str | None, kwargs: dict[str, Any]) 
 
     # Find the Args section and modify it
     in_args_section = False
+    args_indent: int | None = None
+    param_indent: int | None = None
     skip_lines = False
-    current_param = None
+    param_re = re.compile(r"^(\s*)(\w+)\s*(?:\([^)]*\))?\s*:")
 
     for line in lines:
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
         # Check if entering Args section
-        if "Args:" in line:
+        if stripped in {"Args:", "Arguments:", "Keyword Args:", "Keyword Arguments:"}:
             in_args_section = True
+            args_indent = indent
+            param_indent = None
+            skip_lines = False
             new_lines.append(line)
             continue
-        if in_args_section and line.strip() and not line.startswith(" "):
+        if in_args_section and stripped and args_indent is not None and indent <= args_indent:
             in_args_section = False
-        if in_args_section and ":" in line:
-            # Get parameter name from the line
-            param_name = line.strip().split(":", 1)[0].strip()
-            if param_name in kwargs:
-                skip_lines = True
-                current_param = param_name
-            else:
-                skip_lines = False
-                current_param = None
-        if in_args_section and current_param and line.strip() and ":" in line.lstrip():
-            new_param = line.strip().split(":", 1)[0].strip()
-            if new_param != current_param:
-                skip_lines = False
-                current_param = None
+            skip_lines = False
+        if in_args_section and (m := param_re.match(line)):
+            line_indent = len(m.group(1))
+            if param_indent is None or line_indent <= param_indent:
+                param_indent = line_indent
+                skip_lines = m.group(2) in kwargs
 
         # Add the line if not skipping
         if not skip_lines:

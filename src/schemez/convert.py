@@ -3,7 +3,7 @@
 import copy
 import dataclasses
 import inspect
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from pydantic.fields import FieldInfo
@@ -52,12 +52,20 @@ def get_function_model(func: AnyCallable, *, name: str | None = None) -> type[Sc
         if param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
             continue
 
-        # Create field with defaults if available
-        field = Field(
-            default=... if param.default is param.empty else param.default,
-            description=param_docs.get(param_name),  # TODO: Add docstring parsing
-        )
-        fields[param_name] = (hints.get(param_name, Any), field)
+        annotation = hints.get(param_name, Any)
+        doc = param_docs.get(param_name)
+        if isinstance(param.default, FieldInfo):
+            field = copy.copy(param.default)
+            if field.description is None and doc is not None:
+                field.description = doc
+        elif doc is not None and not _has_annotated_description(annotation):
+            field = Field(
+                default=... if param.default is param.empty else param.default,
+                description=doc,
+            )
+        else:
+            field = Field(default=... if param.default is param.empty else param.default)
+        fields[param_name] = (annotation, field)
     func_name = get_object_name(func, "unknown")
     model_name = name or f"{func_name}Params"
     return create_model(model_name, **fields, __base__=Schema, __doc__=description)
@@ -108,6 +116,16 @@ def get_ctor_basemodel(cls: type) -> type[Schema]:
         base = _schema_base(getattr(cls, "__pydantic_config__", ConfigDict()))
         return create_model(cls.__name__, __base__=base, **fields)
     return get_function_model(cls.__init__, name=cls.__name__)
+
+
+def _has_annotated_description(annotation: Any) -> bool:
+    """Whether `Annotated[..., Field(description=...)]` already supplies a description."""
+    if get_origin(annotation) is not Annotated:
+        return False
+    return any(
+        isinstance(meta, FieldInfo) and meta.description is not None
+        for meta in get_args(annotation)[1:]
+    )
 
 
 def _constructor_field(info: FieldInfo) -> FieldInfo:

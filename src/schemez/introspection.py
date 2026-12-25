@@ -51,20 +51,52 @@ def get_signature(func: Any) -> inspect.Signature:
     return type(sig)(params, return_annotation=ret, __validate_parameters__=False)
 
 
+def get_docstring(func: Any) -> str | None:
+    """Docstring of a callable, unwrapping `functools.partial` and callable objects."""
+    while isinstance(func, functools.partial):
+        func = func.func
+    if (
+        not isinstance(func, type)
+        and not inspect.isroutine(func)
+        and "__doc__" not in getattr(func, "__dict__", ())
+        and callable(func)
+        and inspect.isfunction(call := type(func).__call__)
+        and call.__doc__
+    ):
+        return call.__doc__
+    return getattr(func, "__doc__", None)
+
+
+def _hint_target(obj: Any) -> Any:
+    """Unwrap `functools.partial` and callable instances to the function holding their hints."""
+    while isinstance(obj, functools.partial):
+        obj = obj.func
+    if (
+        not isinstance(obj, type)
+        and not inspect.isroutine(obj)
+        and "__annotations__" not in getattr(obj, "__dict__", ())
+        and callable(obj)
+        and inspect.isfunction(call := type(obj).__call__)
+    ):
+        return call
+    return obj
+
+
 def get_resolved_hints(obj: Any, *, include_extras: bool = True) -> dict[str, Any]:
     """Evaluated type hints of a function or class.
 
     Like `typing.get_type_hints`, but names that can't be resolved (e.g. imports under
     `TYPE_CHECKING`) don't spoil the others: only the unresolvable parts become `Any`.
     """
+    target = _hint_target(obj)
     try:
-        return typing.get_type_hints(obj, include_extras=include_extras)
+        return typing.get_type_hints(target, include_extras=include_extras)
     except Exception:  # noqa: BLE001
         try:
-            hints = typing.get_type_hints(obj, include_extras=include_extras, format=_FORWARDREF)
+            hints = typing.get_type_hints(target, include_extras=include_extras, format=_FORWARDREF)
         except Exception:  # noqa: BLE001
             return {}
-    return {name: resolve_annotation(ann, obj) for name, ann in hints.items()}
+    return {name: resolve_annotation(ann, target) for name, ann in hints.items()}
 
 
 def resolve_annotation(annotation: Any, owner: Any = None) -> Any:
@@ -154,8 +186,7 @@ def _evaluate_forward_ref(ref: ForwardRef, owner: Any) -> Any:
 
 def _globals_of(obj: Any) -> dict[str, Any]:
     obj = getattr(obj, "__func__", obj)
-    if isinstance(obj, functools.partial):
-        obj = obj.func
+    obj = _hint_target(obj)
     obj = inspect.unwrap(obj) if callable(obj) else obj
     if isinstance(obj, type):
         module = sys.modules.get(obj.__module__)
