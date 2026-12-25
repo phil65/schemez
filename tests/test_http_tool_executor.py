@@ -218,6 +218,42 @@ async def test_server_passes_the_arguments(
         assert len(mock_handler.calls) == 3  # noqa: PLR2004
 
 
+async def test_server_validates_with_the_original_schema():
+    """Models, enums of numbers and null are valid if the schema says so."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("oxmodel")
+    import httpx2
+
+    properties = {
+        "place": {"$ref": "#/$defs/Place"},
+        "unit": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "days": {"enum": [1, 7]},
+    }
+    place = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    parameters = {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "$defs": {"Place": place},
+    }
+    schema = {"type": "function", "function": {"name": "forecast", "parameters": parameters}}
+    calls: list[dict[str, Any]] = []
+
+    async def handler(name: str, tool_input: BaseModel) -> str:
+        calls.append(tool_input.model_dump())
+        return "ok"
+
+    app = await HttpToolExecutor([schema], handler).generate_server_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        arguments = {"place": {"city": "Rome"}, "unit": None, "days": 7}
+        response = await client.post("/tools/forecast", json=arguments)
+        assert (response.status_code, calls) == (200, [arguments])
+        for wrong in ({"place": {}}, {"unit": 5}, {"days": 2}):
+            response = await client.post("/tools/forecast", json=arguments | wrong)
+            assert response.status_code == 422  # noqa: PLR2004
+
+
 @pytest.mark.parametrize("background", [False, True])
 async def test_start_server_in_running_loop(
     background: bool,

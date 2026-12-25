@@ -161,8 +161,11 @@ async def {name}({params}) -> str:
 
         input_models: dict[str, type[BaseModel]] = {}
         for schema_dict in await self._load_schemas():
-            schema = FunctionSchema.from_dict(schema_dict)
-            input_models[schema.name] = create_param_model(dict(schema.parameters)) or NoInput
+            name = FunctionSchema.from_dict(schema_dict).name
+            # The original parameters: the cleaned ones of FunctionSchema refuse some valid
+            # arguments (null for a required `string | null`)
+            parameters = schema_dict.get("function", schema_dict).get("parameters", {})
+            input_models[name] = create_param_model(parameters) or NoInput
         app = FastAPI(title="Tool Server", version="1.0.0")
 
         @app.post("/tools/{tool_name}")
