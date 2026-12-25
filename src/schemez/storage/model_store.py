@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast, get_args, get_origin
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Iterator, Sequence
 
     import aiosqlite
 
@@ -81,6 +82,30 @@ def _is_complex_type(annotation: Any) -> bool:
     return annotation not in TYPE_MAP
 
 
+def _dump_json(value: Any, annotation: Any) -> str:
+    """JSON of a value with types only pydantic can dump."""
+    adapter = TypeAdapter(annotation)
+    text = json.dumps(adapter.dump_python(value, mode="json"))
+    for secret in _iter_secrets(adapter.dump_python(value)):
+        # Unless a serializer of its own writes the value, only "**********" would be stored.
+        if (masked := to_jsonable_python(secret)) and masked in text:
+            msg = f"Can't store a {type(secret).__name__}: its value would be lost"
+            raise TypeError(msg)
+    return text
+
+
+def _iter_secrets(data: Any) -> Iterator[Any]:
+    match data:
+        case Secret() | SecretStr() | SecretBytes():
+            yield data
+        case dict():
+            for item in data.items():
+                yield from _iter_secrets(item)
+        case list() | tuple() | set() | frozenset():
+            for item in data:
+                yield from _iter_secrets(item)
+
+
 def _serialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
     """Serialize a Python value for SQLite storage."""
     if value is None:
@@ -92,7 +117,7 @@ def _serialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
         try:
             return json.dumps(value)
         except TypeError:  # an enum, a UUID, a list of models, ...
-            return json.dumps(TypeAdapter(annotation).dump_python(value, mode="json"))
+            return _dump_json(value, annotation)
 
     match value:
         case datetime():
@@ -443,11 +468,17 @@ class ModelStore[T: BaseModel]:
     async def insert(self, instance: T) -> int:
         """Insert a model instance.
 
+        A value in a field without a concrete type (`Any`) comes back as its JSON data, an
+        enum member for example as its value.
+
         Args:
             instance: The model instance to insert
 
         Returns:
             The inserted row's id
+
+        Raises:
+            TypeError: If a field can't be stored, e.g. a `SecretStr`
         """
         async with self._transaction() as conn:
             return await self._insert_row(conn, instance)

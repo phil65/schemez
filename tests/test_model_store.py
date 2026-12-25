@@ -9,7 +9,16 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    create_model,
+    field_serializer,
+)
 import pytest
 
 from schemez.storage import ModelStore
@@ -380,6 +389,43 @@ async def test_types_json_does_not_know(annotation: Any, value: Any) -> None:
         item = model(value=value)
         assert await store.get(await store.insert(item)) == item
         assert await store.query(value=value) == [item]
+
+
+class Login(BaseModel):
+    user: str
+    password: SecretStr
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value"),
+    [
+        (SecretStr, SecretStr("pw")),
+        (SecretBytes | None, SecretBytes(b"pw")),
+        (Secret[int], Secret[int](1)),
+        (dict[str, list[SecretStr]], {"a": [SecretStr("pw")]}),
+        (list[Login], [Login(user="x", password=SecretStr("pw"))]),
+        (Any, SecretStr("pw")),
+    ],
+)
+async def test_secrets_are_refused(annotation: Any, value: Any) -> None:
+    """Pydantic writes them as "**********": the value would be lost without a message."""
+    model = create_model("Item", value=(annotation, ...))
+    async with ModelStore(model) as store:
+        with pytest.raises(TypeError, match="Can't store a Secret"):
+            await store.insert(model(value=value))
+        assert await store.count() == 0
+
+
+async def test_secrets_with_a_serializer_of_their_own() -> None:
+    class Account(Login):
+        @field_serializer("password", when_used="json")
+        def _dump_password(self, value: SecretStr) -> str:
+            return value.get_secret_value()
+
+    model = create_model("Item", value=(list[Account], ...))
+    async with ModelStore(model) as store:
+        item = model(value=[Account(user="x", password=SecretStr("pw"))])
+        assert await store.get(await store.insert(item)) == item
 
 
 async def test_stored_text_of_json_types_is_unchanged() -> None:
