@@ -7,11 +7,16 @@ import httpx2
 from upath import UPath
 import yamling
 
+from schemez.jsonschema_utils import merge_schemas
+from schemez.log import get_logger
 from schemez.openapi.resolver import resolve_openapi_refs
 
 
 if TYPE_CHECKING:
     from upath.types import JoinablePathLike
+
+
+logger = get_logger(__name__)
 
 
 def load_openapi_spec(url_or_path: JoinablePathLike, timeout: float = 30.0) -> dict[str, Any]:
@@ -77,10 +82,15 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 and (content := request_body.get("content", {}))
                 and (json_schema := content.get("application/json", {}).get("schema"))
                 and isinstance(json_schema, dict)
-                and (properties := json_schema.get("properties", {}))
             ):
-                for name, schema in properties.items():
-                    if isinstance(schema, dict) and "$ref" not in schema:
+                json_schema = _merge_all_of(json_schema)
+                if not (properties := json_schema.get("properties") or {}):
+                    logger.warning(
+                        "Only request bodies with properties are supported, %s has no body", op_id
+                    )
+                for name, prop in properties.items():
+                    if isinstance(prop, dict) and "$ref" not in prop:
+                        schema = _merge_all_of(prop)
                         params.append({
                             "name": name,
                             "in": "body",
@@ -98,6 +108,23 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             }
 
     return operations
+
+
+def _merge_all_of(schema: dict[str, Any]) -> dict[str, Any]:
+    """The schema with the parts of its `allOf` merged, without unresolved refs."""
+    if not isinstance(parts := schema.get("allOf"), list):
+        return schema
+    result = _mergeable({k: v for k, v in schema.items() if k != "allOf"})
+    for part in parts:
+        if isinstance(part, dict) and "$ref" not in part:
+            result = merge_schemas(result, _mergeable(_merge_all_of(part)))
+    return result
+
+
+def _mergeable(schema: dict[str, Any]) -> dict[str, Any]:
+    """Without mistakes of hand-written specs: empty `properties:`, `required: true`."""
+    kinds = {"properties": dict, "required": list}
+    return {k: v for k, v in schema.items() if k not in kinds or isinstance(v, kinds[k])}
 
 
 def _usable_params(params: Any) -> list[dict[str, Any]]:

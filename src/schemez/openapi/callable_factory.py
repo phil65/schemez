@@ -187,7 +187,8 @@ class OpenAPICallableFactory:
         if responses := config.get("responses"):
             lines.append("")
             lines.append("Returns:")
-            resps = [r for code, r in responses.items() if code.startswith("2")]
+            # YAML reads an unquoted `200:` as an int
+            resps = [r for code, r in responses.items() if str(code).startswith("2")]
             lines.extend(f"    {r.get('description', '')}" for r in resps)
 
         return "\n".join(lines)

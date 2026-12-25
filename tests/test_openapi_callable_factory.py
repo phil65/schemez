@@ -179,3 +179,13 @@ async def test_old_style_handler_still_works() -> None:
     func = OpenAPICallableFactory({}, handler).create_callable("list_pets", _LIST_CONFIG)
     assert await func(limit=2, tag=None, **{"X-Trace": "abc", "session": "s1"}) == {"ok": True}
     assert calls == [("get", "/pets", {"limit": 2}, None)]
+
+
+def test_response_codes_may_be_numbers() -> None:
+    """YAML reads an unquoted `200:` as an int."""
+    responses = {200: {"description": "The pets"}, 404: {"description": "Nothing"}}
+    paths = {"/pets": {"get": {"operationId": "list_pets", "responses": responses}}}
+    config = parse_operations(paths)["list_pets"]
+    func = OpenAPICallableFactory({}, _handler).create_callable("list_pets", config)
+    assert "The pets" in (func.__doc__ or "")
+    assert "Nothing" not in (func.__doc__ or "")
