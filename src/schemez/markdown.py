@@ -2,6 +2,7 @@
 
 import importlib
 import inspect
+import re
 import types
 from typing import (
     TYPE_CHECKING,
@@ -56,6 +57,13 @@ def _format_code_header(
     return f"```{path}#L{line_start}-{line_end}"
 
 
+def _escape_md_cell(value: Any) -> str:
+    """Escape pipes and collapse newlines so a value stays inside a single Markdown table cell."""
+    text = str(value)
+    text = re.sub(r"\s*\r?\n\s*", " ", text).strip()
+    return text.replace("|", r"\|")
+
+
 DEFAULT_TEMPLATE = """\
 {%- macro render_model(model, level) %}
 {{ '#' * level }} {{ model.name }}
@@ -64,11 +72,19 @@ DEFAULT_TEMPLATE = """\
 {% endif %}
 {%- if model.fields %}
 
+{% if include_defaults -%}
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 {% for field in model.fields -%}
-| `{{ field.name }}` | `{{ field.type }}` | {{ "✓" if field.required else "" }} | {{ field.default if field.default is not none else "-" }} | {{ field.description or "" }} |
+| `{{ field.name | md_cell }}` | `{{ field.type | md_cell }}` | {{ "✓" if field.required else "" }} | {{ (field.default if field.default is not none else "-") | md_cell }} | {{ (field.description or "") | md_cell }} |
 {% endfor %}
+{%- else -%}
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+{% for field in model.fields -%}
+| `{{ field.name | md_cell }}` | `{{ field.type | md_cell }}` | {{ "✓" if field.required else "" }} | {{ (field.description or "") | md_cell }} |
+{% endfor %}
+{%- endif %}
 {%- if include_constraints and model.constraints %}
 
 {{ '#' * (level + 1) }} Constraints
@@ -98,8 +114,6 @@ DEFAULT_TEMPLATE = """\
 
 def _clean_markdown(text: str) -> str:
     """Remove excessive blank lines from markdown output."""
-    import re
-
     # Replace 3+ newlines with 2 newlines
     return re.sub(r"\n{3,}", "\n\n", text)
 
@@ -165,14 +179,16 @@ def _resolve_type_name(type_schema: dict[str, Any], defs: dict[str, Any]) -> str
         return type_schema["$ref"].rsplit("/", 1)[-1]
 
     if "anyOf" in type_schema:
-        types = []
-        for option in type_schema["anyOf"]:
-            if option.get("type") == "null":
-                continue
-            types.append(_resolve_type_name(option, defs))
-        if len(types) == 1:
-            return f"{types[0]} | None"
-        return " | ".join(types) + " | None"
+        has_null = any(option.get("type") == "null" for option in type_schema["anyOf"])
+        non_null = [
+            _resolve_type_name(option, defs)
+            for option in type_schema["anyOf"]
+            if option.get("type") != "null"
+        ]
+        if not non_null:
+            return "None"
+        result = " | ".join(non_null)
+        return f"{result} | None" if has_null else result
 
     if "oneOf" in type_schema:
         types = [_resolve_type_name(opt, defs) for opt in type_schema["oneOf"]]
@@ -591,6 +607,7 @@ def model_to_markdown(
     )
 
     env = minijinja.Environment(auto_escape_callback=lambda _name: None, pycompat=True)
+    env.add_filter("md_cell", _escape_md_cell)
     result = env.render_str(template or DEFAULT_TEMPLATE, **context).strip() + "\n"
     return _clean_markdown(result)
 
@@ -698,7 +715,9 @@ def instance_to_markdown(
 
         json_schema = instance.model_json_schema()
         yaml_lines = base_yaml.strip().split("\n")
-        commented_lines = process_yaml_lines(yaml_lines, json_schema)
+        commented_lines = process_yaml_lines(
+            yaml_lines, json_schema, as_listitem=as_listitem, wrapped_in=wrapped_in
+        )
         yaml_content = "\n".join(commented_lines)
         # Build output with header and docstring
         model_class = type(instance)
@@ -743,7 +762,9 @@ def instance_to_markdown(
         values_md = f"\n{'#' * header_level} Current Values\n\n"
         values_md += "| Field | Value |\n|-------|-------|\n"
         for field_name, value in instance.model_dump().items():
-            values_md += f"| `{field_name}` | `{_format_default(value)}` |\n"
+            escaped_name = _escape_md_cell(field_name)
+            escaped_val = _escape_md_cell(_format_default(value))
+            values_md += f"| `{escaped_name}` | `{escaped_val}` |\n"
         result = result.rstrip() + "\n" + values_md
 
     return result

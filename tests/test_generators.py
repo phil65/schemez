@@ -1,10 +1,14 @@
 """Test data generation from JSON schema."""
 
+from datetime import date, datetime, time, timedelta
+import ipaddress
 from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, create_model
 import pytest
 
+from schemez import Schema
 from schemez.generators import SchemaDataGenerator
 
 
@@ -127,3 +131,31 @@ def test_floats_with_wide_limits_are_like_integers() -> None:
     values = [SchemaDataGenerator(schema, seed=seed).generate() for seed in range(4)]
     assert values == [1, 2, 3, 1]
     assert SchemaDataGenerator(schema).generate_maximal() == 3  # noqa: PLR2004
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    [
+        date,
+        datetime,
+        time,
+        timedelta,
+        UUID,
+        HttpUrl,
+        ipaddress.IPv4Address,
+        ipaddress.IPv6Address,
+        Annotated[str, Field(max_length=5)],
+        Annotated[str, Field(min_length=3, max_length=5)],
+        Annotated[int, Field(multiple_of=7, ge=1)],
+        Annotated[float, Field(multiple_of=0.5, gt=0.0, lt=3.0)],
+        dict[UUID, int],
+    ],
+)
+@pytest.mark.parametrize("mode", ["minimal", "default", "maximal"])
+def test_generate_test_data_handles_formats_lengths_multiples_and_property_names(
+    field_type: object,
+    mode: Literal["minimal", "default", "maximal"],
+) -> None:
+    model = create_model("Model", __base__=Schema, value=(field_type, ...))
+    instance = model.generate_test_data(mode=mode)
+    assert instance is not None

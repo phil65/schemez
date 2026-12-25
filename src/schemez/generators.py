@@ -3,7 +3,8 @@
 Based on code from pydantic-ais TestModel, credits to them.
 """
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 import math
 import re
 import string
@@ -196,7 +197,7 @@ class SchemaDataGenerator:
                     data[key] = self._gen_any(value)
 
         if addition_props := schema.get("additionalProperties"):
-            add_prop_key = "example_name"
+            add_prop_key = self._additional_prop_key(schema, maximal=False)
             while add_prop_key in data:
                 add_prop_key += "_"
             if addition_props is True:
@@ -218,7 +219,7 @@ class SchemaDataGenerator:
                     data[key] = self._gen_any_maximal(value)
 
         if addition_props := schema.get("additionalProperties"):
-            add_prop_key = "example_name"
+            add_prop_key = self._additional_prop_key(schema, maximal=True)
             while add_prop_key in data:
                 add_prop_key += "_"
             if addition_props is True:
@@ -227,6 +228,15 @@ class SchemaDataGenerator:
                 data[add_prop_key] = self._gen_any_maximal(addition_props)
 
         return data
+
+    def _additional_prop_key(self, schema: dict[str, Any], *, maximal: bool) -> str:
+        """Key name for `additionalProperties`, respecting `propertyNames` if present."""
+        if isinstance(prop_names := schema.get("propertyNames"), dict):
+            # propertyNames always describes string keys even when `type` is omitted
+            key_schema = {"type": "string", **prop_names}
+            key = self._gen_any_maximal(key_schema) if maximal else self._gen_any(key_schema)
+            return str(key)
+        return "example_name"
 
     def _expand_ref(self, ref: str, *, maximal: bool) -> Any:
         key = _def_key(ref)
@@ -346,40 +356,83 @@ def _reachable_defs(defs: dict[str, Any]) -> dict[str, set[str]]:
     return reachable
 
 
-def _str_gen(schema: dict[str, Any], seed: int = 0) -> str:  # noqa: PLR0911
+def _format_str(fmt: str, seed: int) -> str | None:  # noqa: PLR0911
+    """Generate a valid string for a JSON Schema `format`, or None if unknown."""
+    match fmt:
+        case "date":
+            return (date(2024, 1, 1) + timedelta(days=seed)).isoformat()
+        case "date-time":
+            dt = datetime(2024, 1, 1, 12, 0, tzinfo=UTC) + timedelta(seconds=seed)
+            return dt.isoformat().replace("+00:00", "Z")
+        case "time":
+            dt = datetime(2024, 1, 1, 12, 0, tzinfo=UTC) + timedelta(seconds=seed)
+            return dt.time().isoformat()
+        case "duration":
+            return f"PT{seed + 1}S"
+        case "email" | "idn-email":
+            return f"user{seed}@example.com"
+        case "uri" | "iri" | "uri-reference":
+            return f"https://example.com/resource{seed}"
+        case "uuid":
+            return f"12345678-1234-4234-8234-12345678{seed % 10000:04d}"
+        case "ipv4":
+            return f"192.0.2.{seed % 254 + 1}"
+        case "ipv6":
+            return f"2001:db8::{seed % 65535 + 1:x}"
+        case "ipv4-network":
+            return "192.0.2.0/24"
+        case "ipv6-network":
+            return "2001:db8::/32"
+        case "hostname" | "idn-hostname":
+            return f"host{seed}.example.com"
+        case "json-pointer":
+            return f"/item/{seed}"
+        case "byte":
+            return "YQ=="
+        case "regex":
+            return "^a+$"
+        case "binary" | "path":
+            return f"/tmp/file{seed}.txt"
+        case _:
+            return None
+
+
+def _repeat_to_length(unit: str, length: int) -> str:
+    """Repeat `unit` and slice so the result has exact length `length`."""
+    if length <= 0:
+        return ""
+    return (unit * (length // len(unit) + 1))[:length]
+
+
+def _str_gen(schema: dict[str, Any], seed: int = 0) -> str:
     """Generate a string from a JSON Schema string type."""
-    if (min_len := schema.get("minLength")) is not None:
-        return _char(seed=seed) * min_len
     if schema.get("maxLength") == 0:
         return ""
-    if fmt := schema.get("format"):
-        match fmt:
-            case "date":
-                return (date(2024, 1, 1) + timedelta(days=seed)).isoformat()
-            case "email":
-                return f"user{seed}@example.com"
-            case "uri":
-                return f"https://example.com/resource{seed}"
-            case "uuid":
-                # Generate a simple UUID-like string
-                return f"12345678-1234-1234-1234-12345678{seed:04d}"
-
-    return _char(seed=seed)
+    if (fmt := schema.get("format")) and (formatted := _format_str(fmt, seed)) is not None:
+        return formatted
+    max_len = schema.get("maxLength")
+    if (min_len := schema.get("minLength")) is not None:
+        return _repeat_to_length(_char(seed=seed), min_len)
+    val = _char(seed=seed)
+    if max_len is not None and len(val) > max_len:
+        return val[:max_len]
+    return val
 
 
 def _str_gen_maximal(schema: dict[str, Any], seed: int = 0) -> str:
     """Generate maximal string data."""
-    if (max_len := schema.get("maxLength")) is not None:
-        # Cap at reasonable limit for maximal generation
-        effective_max = min(max_len, 100)
-        return _char(seed=seed) * effective_max
-
+    if schema.get("maxLength") == 0:
+        return ""
+    if (fmt := schema.get("format")) and (formatted := _format_str(fmt, seed)) is not None:
+        return formatted
     min_len = schema.get("minLength", 1)
-    # For maximal without max constraint, use a reasonable default
-    return _char(seed=seed) * max(min_len, 10)
+    if (max_len := schema.get("maxLength")) is not None:
+        effective_max = max(min_len, min(max_len, 100)) if min_len <= max_len else max_len
+        return _repeat_to_length(_char(seed=seed), effective_max)
+    return _repeat_to_length(_char(seed=seed), max(min_len, 10))
 
 
-def _int_gen(schema: dict[str, Any], seed: int = 0) -> int:
+def _int_gen(schema: dict[str, Any], seed: int = 0) -> int:  # noqa: PLR0911
     """Generate an integer from a JSON Schema integer type."""
     maximum = schema.get("maximum")
     if maximum is None:
@@ -392,6 +445,21 @@ def _int_gen(schema: dict[str, Any], seed: int = 0) -> int:
         exc_min = schema.get("exclusiveMinimum")
         if exc_min is not None:
             minimum = exc_min + 1
+
+    if (step := schema.get("multipleOf")) and step > 0 and float(step).is_integer():
+        step_int = int(step)
+        if minimum is not None and maximum is not None:
+            first = math.ceil(minimum / step_int) * step_int
+            last = math.floor(maximum / step_int) * step_int
+            if first <= last:
+                count = (last - first) // step_int + 1
+                return first + (seed % count) * step_int
+        elif minimum is not None:
+            return math.ceil(minimum / step_int) * step_int + seed * step_int
+        elif maximum is not None:
+            return math.floor(maximum / step_int) * step_int - seed * step_int
+        else:
+            return seed * step_int
 
     if minimum is not None and maximum is not None:
         return minimum + seed % (maximum - minimum + 1)
@@ -406,6 +474,24 @@ def _float_gen(schema: dict[str, Any], seed: int = 0, *, maximal: bool = False) 
     """Generate a float: the same as for an integer, if the limits have room for that."""
     low = schema.get("minimum", schema.get("exclusiveMinimum"))
     high = schema.get("maximum", schema.get("exclusiveMaximum"))
+    if (step := schema.get("multipleOf")) and step > 0:
+        d_step = Decimal(str(step))
+        k_min: int | None = None
+        if low is not None:
+            k_min = math.ceil(low / step) if "minimum" in schema else math.floor(low / step) + 1
+        k_max: int | None = None
+        if high is not None:
+            k_max = math.floor(high / step) if "maximum" in schema else math.ceil(high / step) - 1
+        if k_min is not None and k_max is not None and k_min <= k_max:
+            k = k_max if maximal else k_min + seed % (k_max - k_min + 1)
+        elif k_max is not None:
+            k = k_max if maximal else k_max - seed
+        elif k_min is not None:
+            k = k_min + max(1, int(1000 / step)) if maximal else k_min + seed
+        else:
+            k = max(1, int(1000 / step)) if maximal else seed
+        return float(Decimal(k) * d_step)
+
     if low is not None and high is not None:
         # An exclusive limit is moved by 1, as for integers
         minimum = low if "minimum" in schema else low + 1
@@ -443,14 +529,23 @@ def _int_gen_maximal(schema: dict[str, Any]) -> int:
         if exc_max is not None:
             maximum = exc_max - 1
 
-    if maximum is not None:
-        return maximum
-
     minimum = schema.get("minimum")
     if minimum is None:
         exc_min = schema.get("exclusiveMinimum")
         if exc_min is not None:
             minimum = exc_min + 1
+
+    if (step := schema.get("multipleOf")) and step > 0 and float(step).is_integer():
+        step_int = int(step)
+        if maximum is not None:
+            return math.floor(maximum / step_int) * step_int
+        if minimum is not None:
+            first = math.ceil(minimum / step_int) * step_int
+            return first + max(1, 1000 // step_int) * step_int
+        return max(1, 1000 // step_int) * step_int
+
+    if maximum is not None:
+        return maximum
 
     if minimum is not None:
         # For maximal without max constraint, use reasonable large value
