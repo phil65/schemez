@@ -1,15 +1,18 @@
 """Async SQLite storage for Pydantic models."""
 
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Iterator, Sequence
 
     import aiosqlite
 
@@ -79,6 +82,30 @@ def _is_complex_type(annotation: Any) -> bool:
     return annotation not in TYPE_MAP
 
 
+def _dump_json(value: Any, annotation: Any) -> str:
+    """JSON of a value with types only pydantic can dump."""
+    adapter = TypeAdapter(annotation)
+    text = json.dumps(adapter.dump_python(value, mode="json"))
+    for secret in _iter_secrets(adapter.dump_python(value)):
+        # Unless a serializer of its own writes the value, only "**********" would be stored.
+        if (masked := to_jsonable_python(secret)) and masked in text:
+            msg = f"Can't store a {type(secret).__name__}: its value would be lost"
+            raise TypeError(msg)
+    return text
+
+
+def _iter_secrets(data: Any) -> Iterator[Any]:
+    match data:
+        case Secret() | SecretStr() | SecretBytes():
+            yield data
+        case dict():
+            for item in data.items():
+                yield from _iter_secrets(item)
+        case list() | tuple() | set() | frozenset():
+            for item in data:
+                yield from _iter_secrets(item)
+
+
 def _serialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
     """Serialize a Python value for SQLite storage."""
     if value is None:
@@ -87,7 +114,10 @@ def _serialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
     if _is_complex_type(annotation):
         if isinstance(value, BaseModel):
             return value.model_dump_json()
-        return json.dumps(value)
+        try:
+            return json.dumps(value)
+        except TypeError:  # an enum, a UUID, a list of models, ...
+            return _dump_json(value, annotation)
 
     match value:
         case datetime():
@@ -135,7 +165,7 @@ def _deserialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
             if non_none:
                 actual_type = non_none[0]
         if isinstance(actual_type, type) and issubclass(actual_type, BaseModel):
-            return actual_type.model_validate(data)
+            return actual_type.model_validate(data, by_name=True)
         return data
 
     return value
@@ -188,6 +218,7 @@ class ModelStore[T: BaseModel]:
         self._table_name = table_name
         self._columns: list[tuple[str, str, bool, Any]] | None = None
         self._import_path: str | None = None
+        self._write_lock = asyncio.Lock()
 
         # Validate: can't create new DB without model_type
         if model_type is None:
@@ -398,6 +429,18 @@ class ModelStore[T: BaseModel]:
             raise RuntimeError(msg)
         return self._connection
 
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncGenerator[aiosqlite.Connection]:
+        """One write at a time: the connection has only one transaction for all tasks."""
+        conn = self._ensure_connected()
+        async with self._write_lock:
+            try:
+                yield conn
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
     def _instance_to_row(self, instance: T) -> dict[str, Any]:
         """Convert model instance to row dict with serialized values."""
         if self._columns is None:
@@ -420,21 +463,25 @@ class ModelStore[T: BaseModel]:
         for name, _, _, annotation in self._columns:
             value = row[name]
             data[name] = _deserialize_value(value, annotation)
-        return self._model_type.model_validate(data)
+        return self._model_type.model_validate(data, by_name=True)  # the columns' names
 
     async def insert(self, instance: T) -> int:
         """Insert a model instance.
+
+        A value in a field without a concrete type (`Any`) comes back as its JSON data, an
+        enum member for example as its value.
 
         Args:
             instance: The model instance to insert
 
         Returns:
             The inserted row's id
+
+        Raises:
+            TypeError: If a field can't be stored, e.g. a `SecretStr`
         """
-        conn = self._ensure_connected()
-        row_id = await self._insert_row(conn, instance)
-        await conn.commit()
-        return row_id
+        async with self._transaction() as conn:
+            return await self._insert_row(conn, instance)
 
     async def _insert_row(self, conn: aiosqlite.Connection, instance: T) -> int:
         row = self._instance_to_row(instance)
@@ -447,7 +494,7 @@ class ModelStore[T: BaseModel]:
         return row_id
 
     async def insert_many(self, instances: Sequence[T]) -> list[int]:
-        """Insert multiple model instances.
+        """Insert multiple model instances, all or none.
 
         Args:
             instances: The model instances to insert
@@ -455,14 +502,8 @@ class ModelStore[T: BaseModel]:
         Returns:
             List of inserted row ids
         """
-        conn = self._ensure_connected()
-        try:  # one transaction for all rows
-            ids = [await self._insert_row(conn, instance) for instance in instances]
-        except BaseException:
-            await conn.rollback()
-            raise
-        await conn.commit()
-        return ids
+        async with self._transaction() as conn:
+            return [await self._insert_row(conn, instance) for instance in instances]
 
     async def get(self, row_id: int) -> T | None:
         """Fetch a model instance by id.
@@ -502,11 +543,10 @@ class ModelStore[T: BaseModel]:
         Returns:
             True if a row was deleted, False otherwise
         """
-        conn = self._ensure_connected()
         sql = f"DELETE FROM {self._quoted_table} WHERE id = ?"
-        cursor = await conn.execute(sql, (row_id,))
-        await conn.commit()
-        return cursor.rowcount > 0
+        async with self._transaction() as conn:
+            cursor = await conn.execute(sql, (row_id,))
+            return cursor.rowcount > 0
 
     async def count(self) -> int:
         """Count total rows in the table.
