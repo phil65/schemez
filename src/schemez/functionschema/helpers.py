@@ -462,13 +462,19 @@ def _cached_pydantic_schema(typ: type) -> dict[str, Any]:
 
 
 def determine_function_type(func: Callable[..., Any]) -> FunctionType:
-    """Determine the type of the function."""
+    """Determine the type of the function (of `__call__` for other callable objects)."""
+    from schemez.bind_kwargs import BoundFunction
+
+    while isinstance(func, (BoundFunction, functools.partial)):
+        func = func.func
     if inspect.isasyncgenfunction(func):
         return "async_generator"
     if inspect.isgeneratorfunction(func):
         return "sync_generator"
     if inspect.iscoroutinefunction(func):
         return "async"
+    if not isinstance(func, type) and inspect.isfunction(call := type(func).__call__):
+        return determine_function_type(call)
     return "sync"
 
 
