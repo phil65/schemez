@@ -2,10 +2,14 @@
 
 from datetime import date, datetime
 import inspect
+import keyword
 from typing import TYPE_CHECKING, Any, Literal, Union
 from urllib.parse import quote
 from uuid import UUID
 
+from pydantic_core import to_jsonable_python
+
+from schemez.functionschema import FunctionSchema
 from schemez.introspection import get_signature
 from schemez.log import get_logger
 
@@ -31,6 +35,27 @@ FORMAT_MAP: dict[str, type] = {
 }
 
 _EXTRA_REQUEST_ARGS = ("headers", "cookies")
+
+
+def _format_path_scalar(value: Any) -> str:
+    """Format a JSON-serializable scalar for an OpenAPI path segment."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _format_path_value(value: Any) -> str:
+    """Serialize and URL-encode a parameter value for an OpenAPI path segment."""
+    jsonable = to_jsonable_python(value, bytes_mode="base64")
+    if isinstance(jsonable, list):
+        return ",".join(quote(_format_path_scalar(item), safe="") for item in jsonable)
+    if isinstance(jsonable, dict):
+        pairs = [
+            f"{quote(str(k), safe='')},{quote(_format_path_scalar(v), safe='')}"
+            for k, v in jsonable.items()
+        ]
+        return ",".join(pairs)
+    return quote(_format_path_scalar(jsonable), safe="")
 
 
 def _accepted_request_args(handler: Callable[..., Any]) -> set[str]:
@@ -79,13 +104,26 @@ class OpenAPICallableFactory:
             return self._schemas.get(name, schema)
         return schema
 
-    def get_type_for_schema(self, schema: dict[str, Any]) -> type | Any:  # noqa: PLR0911
+    def get_type_for_schema(  # noqa: PLR0911
+        self,
+        schema: dict[str, Any],
+        _seen: frozenset[int | str] = frozenset(),
+    ) -> type | Any:
         """Convert OpenAPI schema to Python type."""
-        schema = self.resolve_schema_ref(schema)
-
-        if "$ref" in schema:
-            logger.debug("Unresolved $ref in schema, using Any: %s", schema.get("$ref"))
+        ref = schema.get("$ref")
+        if isinstance(ref, str):
+            if ref in _seen:
+                return Any
+            resolved = self.resolve_schema_ref(schema)
+            if resolved is not schema:
+                return self.get_type_for_schema(resolved, _seen | {ref, id(resolved)})
+            logger.debug("Unresolved $ref in schema, using Any: %s", ref)
             return Any
+
+        schema_id = id(schema)
+        if schema_id in _seen:
+            return Any
+        seen = _seen | {schema_id}
 
         match schema.get("type"):
             case "string":
@@ -105,15 +143,15 @@ class OpenAPICallableFactory:
                 return bool
 
             case "array":
-                if items := schema.get("items"):
-                    item_type = self.get_type_for_schema(items)
+                if isinstance(items := schema.get("items"), dict):
+                    item_type = self.get_type_for_schema(items, seen)
                     return list[item_type]
                 return list[Any]
 
             case "object":
                 # `additionalProperties: true` is a bool, not a schema
                 if isinstance(additional_props := schema.get("additionalProperties"), dict):
-                    value_type = self.get_type_for_schema(additional_props)
+                    value_type = self.get_type_for_schema(additional_props, seen)
                     type DictType = dict[str, value_type]
                     return DictType
                 return dict[str, Any]
@@ -122,12 +160,20 @@ class OpenAPICallableFactory:
                 return type(None)
 
             case None if "oneOf" in schema:
-                types = [self.get_type_for_schema(s) for s in schema["oneOf"]]
-                return Union[tuple(types)]  # noqa: UP007
+                types = [
+                    self.get_type_for_schema(s, seen)
+                    for s in schema["oneOf"]
+                    if isinstance(s, dict)
+                ]
+                return Union[tuple(types)] if types else Any  # noqa: UP007
 
             case None if "anyOf" in schema:
-                types = [self.get_type_for_schema(s) for s in schema["anyOf"]]
-                return Union[tuple(types)]  # noqa: UP007
+                types = [
+                    self.get_type_for_schema(s, seen)
+                    for s in schema["anyOf"]
+                    if isinstance(s, dict)
+                ]
+                return Union[tuple(types)] if types else Any  # noqa: UP007
 
             case None if "allOf" in schema:
                 return dict[str, Any]
@@ -135,12 +181,25 @@ class OpenAPICallableFactory:
             case _:
                 return Any
 
-    def get_type_description(self, schema: dict[str, Any]) -> str:  # noqa: PLR0911
+    def get_type_description(  # noqa: PLR0911
+        self,
+        schema: dict[str, Any],
+        _seen: frozenset[int | str] = frozenset(),
+    ) -> str:
         """Get human-readable type description for docstrings."""
-        schema = self.resolve_schema_ref(schema)
-
-        if "$ref" in schema:
+        ref = schema.get("$ref")
+        if isinstance(ref, str):
+            if ref in _seen:
+                return ref.rsplit("/", 1)[-1] or "any"
+            resolved = self.resolve_schema_ref(schema)
+            if resolved is not schema:
+                return self.get_type_description(resolved, _seen | {ref, id(resolved)})
             return "any"
+
+        schema_id = id(schema)
+        if schema_id in _seen:
+            return "any"
+        seen = _seen | {schema_id}
 
         match schema.get("type"):
             case "string":
@@ -151,21 +210,47 @@ class OpenAPICallableFactory:
                 return "string"
 
             case "array":
-                if items := schema.get("items"):
-                    item_type = self.get_type_description(items)
+                if isinstance(items := schema.get("items"), dict):
+                    item_type = self.get_type_description(items, seen)
                     return f"array of {item_type}"
                 return "array"
 
             case "object":
-                if properties := schema.get("properties"):
+                if isinstance(properties := schema.get("properties"), dict) and properties:
                     prop_types = [
-                        f"{k}: {self.get_type_description(v)}" for k, v in properties.items()
+                        f"{k}: {self.get_type_description(v, seen)}"
+                        for k, v in properties.items()
+                        if isinstance(v, dict)
                     ]
                     return f"object with {', '.join(prop_types)}"
                 return "object"
 
             case t:
                 return str(t) if t else "any"
+
+    def create_schema(self, operation_id: str, config: dict[str, Any]) -> FunctionSchema:
+        """Create a `FunctionSchema` for an OpenAPI operation."""
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for param in config.get("parameters", []):
+            name = param["name"]
+            schema = dict(param.get("schema") or {})
+            if "description" not in schema and (desc := param.get("description")):
+                schema["description"] = desc
+            properties[name] = schema
+            if param.get("required"):
+                required.append(name)
+
+        param_dict: dict[str, Any] = {"type": "object", "properties": properties}
+        if required:
+            param_dict["required"] = required
+        if self._schemas:
+            param_dict["components"] = {"schemas": self._schemas}
+        return FunctionSchema.from_dict({
+            "name": operation_id,
+            "description": config.get("description") or None,
+            "parameters": param_dict,
+        })
 
     def create_docstring(self, config: dict[str, Any]) -> str:
         """Generate docstring from operation config."""
@@ -203,6 +288,9 @@ class OpenAPICallableFactory:
         required_params: set[str] = set()
         param_defaults: dict[str, Any] = {}
 
+        sig_params: list[inspect.Parameter] = []
+        seen_sig_names: set[str] = set()
+        valid_sig = True
         for param in config.get("parameters", []):
             name = param["name"]
             schema = param.get("schema", {})
@@ -216,6 +304,20 @@ class OpenAPICallableFactory:
 
             if "default" in schema:
                 param_defaults[name] = schema["default"]
+
+            if name.isidentifier() and not keyword.iskeyword(name) and name not in seen_sig_names:
+                seen_sig_names.add(name)
+                default = inspect.Parameter.empty if is_required else schema.get("default", None)
+                sig_params.append(
+                    inspect.Parameter(
+                        name=name,
+                        kind=inspect.Parameter.KEYWORD_ONLY,
+                        default=default,
+                        annotation=annotations[name],
+                    )
+                )
+            else:
+                valid_sig = False
 
         parameters = config.get("parameters", [])
         path_template = config["path"]
@@ -235,6 +337,8 @@ class OpenAPICallableFactory:
             path = path_template
             request_params: dict[str, Any] = {}
             request_body: dict[str, Any] = {}
+            raw_body: Any = None
+            has_raw_body = False
             extras: dict[str, dict[str, Any]] = {"headers": {}, "cookies": {}}
 
             for param in parameters:
@@ -243,19 +347,28 @@ class OpenAPICallableFactory:
                     kwargs[name] = param_defaults[name]
 
                 if name in kwargs:
+                    raw_val = kwargs[name]
                     match param["in"]:
                         case "path":
                             # Encoded: a value must not add path segments or a query
-                            value = quote(str(kwargs[name]), safe="")
-                            path = path.replace(f"{{{name}}}", value)
+                            path = path.replace(f"{{{name}}}", _format_path_value(raw_val))
                         case "query":
-                            request_params[name] = kwargs[name]
+                            request_params[name] = to_jsonable_python(raw_val, bytes_mode="base64")
                         case "body":
-                            request_body[name] = kwargs[name]
+                            serialized = to_jsonable_python(raw_val, bytes_mode="base64")
+                            if param.get("raw_body"):
+                                raw_body = serialized
+                                has_raw_body = True
+                            else:
+                                request_body[name] = serialized
                         case "header":
-                            extras["headers"][name] = kwargs[name]
+                            extras["headers"][name] = to_jsonable_python(
+                                raw_val, bytes_mode="base64"
+                            )
                         case "cookie":
-                            extras["cookies"][name] = kwargs[name]
+                            extras["cookies"][name] = to_jsonable_python(
+                                raw_val, bytes_mode="base64"
+                            )
 
             extra_args: dict[str, Any] = {}
             for arg, values in extras.items():
@@ -270,16 +383,22 @@ class OpenAPICallableFactory:
                         sorted(values),
                         operation_id,
                     )
+            body: Any = raw_body if has_raw_body else (request_body if request_body else None)
             return await request_handler(
                 method=method,
                 path=path,
                 params=request_params,
-                body=request_body if request_body else None,
+                body=body,
                 **extra_args,
             )
 
         operation_method.__name__ = operation_id
         operation_method.__doc__ = self.create_docstring(config)
         operation_method.__annotations__ = {**annotations, "return": dict[str, Any]}
+        if valid_sig:
+            operation_method.__signature__ = inspect.Signature(  # ty: ignore[missing-attribute]
+                parameters=sig_params,
+                return_annotation=dict[str, Any],
+            )
 
         return operation_method

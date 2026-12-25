@@ -1,11 +1,14 @@
 """Python types from OpenAPI schemas."""
 
+from datetime import UTC, datetime
 from typing import Any, get_args
 
 import pytest
 
+from schemez import create_schema
 from schemez.openapi.callable_factory import OpenAPICallableFactory
 from schemez.openapi.loader import parse_operations
+from schemez.openapi.resolver import resolve_openapi_refs
 
 
 async def _handler(*args: Any) -> dict[str, Any]:
@@ -189,3 +192,158 @@ def test_response_codes_may_be_numbers() -> None:
     func = OpenAPICallableFactory({}, _handler).create_callable("list_pets", config)
     assert "The pets" in (func.__doc__ or "")
     assert "Nothing" not in (func.__doc__ or "")
+
+
+def test_recursive_schemas_do_not_recurse_infinitely() -> None:
+    def ref(name: str) -> dict[str, str]:
+        return {"$ref": f"#/components/schemas/{name}"}
+
+    schemas = {
+        "Category": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "children": {"type": "array", "items": ref("Category")},
+            },
+        },
+        "Json": {"oneOf": [{"type": "string"}, {"type": "array", "items": ref("Json")}]},
+        "Folder": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "parent": ref("Folder")},
+        },
+    }
+
+    def post(schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "post": {
+                "requestBody": {"content": {"application/json": {"schema": schema}}},
+                "responses": {},
+            }
+        }
+
+    spec = resolve_openapi_refs(
+        {
+            "openapi": "3.0.3",
+            "paths": {
+                "/categories": post(ref("Category")),
+                "/values": post({"type": "object", "properties": {"value": ref("Json")}}),
+                "/folders": post(ref("Folder")),
+            },
+            "components": {"schemas": schemas},
+        },
+        "file:///spec.json",
+    )
+    factory = OpenAPICallableFactory(spec["components"]["schemas"], _handler)
+    ops = parse_operations(spec["paths"])
+    assert set(
+        factory.create_callable("post_categories", ops["post_categories"]).__annotations__
+    ) == {
+        "name",
+        "children",
+        "return",
+    }
+    assert set(factory.create_callable("post_values", ops["post_values"]).__annotations__) == {
+        "value",
+        "return",
+    }
+    assert set(factory.create_callable("post_folders", ops["post_folders"]).__annotations__) == {
+        "name",
+        "parent",
+        "return",
+    }
+    folder_schema = factory.create_schema("post_folders", ops["post_folders"])
+    assert set(folder_schema.parameters["properties"]) == {"name", "parent"}
+    assert "$defs" in folder_schema.parameters
+
+
+async def test_swagger2_raw_body_and_jsonable_path_and_body_values() -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def handler(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return kwargs
+
+    pet = {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+    paths = {
+        "/pets": {
+            "post": {
+                "operationId": "add_pet",
+                "parameters": [{"in": "body", "name": "pet", "schema": pet}],
+                "responses": {},
+            }
+        },
+        "/events/{when}/{active}/{ids}": {
+            "post": {
+                "operationId": "send_event",
+                "parameters": [
+                    {
+                        "name": "when",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string", "format": "date-time"},
+                    },
+                    {
+                        "name": "active",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "boolean"},
+                    },
+                    {
+                        "name": "ids",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "array", "items": {"type": "integer"}},
+                    },
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "at": {"type": "string", "format": "date-time"},
+                                    "data": {"type": "string", "format": "byte"},
+                                },
+                            }
+                        }
+                    }
+                },
+                "responses": {},
+            }
+        },
+    }
+    ops = parse_operations(paths)
+    factory = OpenAPICallableFactory({}, handler)
+    add_pet = factory.create_callable("add_pet", ops["add_pet"])
+    await add_pet(pet={"name": "Rex"})
+    assert calls[-1]["body"] == {"name": "Rex"}
+
+    send_event = factory.create_callable("send_event", ops["send_event"])
+    dt = datetime(2026, 1, 1, tzinfo=UTC)
+    await send_event(when=dt, active=True, ids=[1, 2], at=dt, data=b"hi")
+    assert calls[-1]["path"] == "/events/2026-01-01T00%3A00%3A00Z/true/1,2"
+    assert calls[-1]["body"] == {"at": "2026-01-01T00:00:00Z", "data": "aGk="}
+
+
+def test_create_schema_for_openapi_operation() -> None:
+    parameters = [
+        {"name": "query", "in": "query", "required": True, "schema": {"type": "string"}},
+        {"name": "X-Request-Id", "in": "header", "required": False, "schema": {"type": "string"}},
+    ]
+    paths = {
+        "/search": {
+            "get": {"operationId": "search", "parameters": parameters[:1], "responses": {}}
+        },
+        "/hdr": {"get": {"operationId": "hdr", "parameters": parameters, "responses": {}}},
+    }
+    ops = parse_operations(paths)
+    factory = OpenAPICallableFactory({}, _handler)
+    search_fn = factory.create_callable("search", ops["search"])
+    for mode in ("simple", "jsonschema", "openai"):
+        schema = create_schema(search_fn, mode=mode)
+        assert list(schema.parameters["properties"]) == ["query"]
+        assert schema.required == ["query"]
+
+    hdr_schema = factory.create_schema("hdr", ops["hdr"])
+    assert list(hdr_schema.parameters["properties"]) == ["query", "X-Request-Id"]
+    assert hdr_schema.required == ["query"]

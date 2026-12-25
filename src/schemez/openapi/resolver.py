@@ -1,7 +1,7 @@
 """OpenAPI reference resolver with HTTP-aware resolution."""
 
 from typing import Any, Self
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin
 
 import httpx2
 import yamling
@@ -27,9 +27,8 @@ class OpenAPIResolver:
         self._cache: dict[str, dict[str, Any]] = {}
         self._client: httpx2.Client | None = None
         self._resolving: set[str] = set()  # Track refs being resolved to detect cycles
-        # Resolved targets that didn't run into a cycle (shared, not copied)
+        # Resolved targets (shared, not copied; may contain cyclic $refs)
         self._resolved: dict[str, Any] = {}
-        self._cycles = 0
 
     @property
     def client(self) -> httpx2.Client:
@@ -101,7 +100,6 @@ class OpenAPIResolver:
             return self._resolved[full_ref]
         if full_ref in self._resolving:  # Detect circular references
             logger.debug("Circular reference detected: %s", full_ref)
-            self._cycles += 1
             return {"$ref": ref}  # Keep original ref to break cycle
 
         doc = self._fetch_document(abs_url)
@@ -112,14 +110,12 @@ class OpenAPIResolver:
             logger.warning("Unresolvable reference %r in %s", ref, current_url)
             return {"$ref": ref}
         self._resolving.add(full_ref)
-        cycles = self._cycles
         try:
             # Recursively resolve any refs in the target, relative to its document
             resolved = self._resolve_value(result, abs_url)
         finally:
             self._resolving.discard(full_ref)
-        if self._cycles == cycles:
-            self._resolved[full_ref] = resolved
+        self._resolved[full_ref] = resolved
         return resolved
 
     def _fetch_document(self, url: str) -> dict[str, Any] | None:
@@ -166,8 +162,8 @@ def _navigate_pointer(doc: dict[str, Any], pointer: str) -> Any:
     current: Any = doc
 
     for part in parts:
-        # Handle JSON pointer escaping
-        cleaned = part.replace("~1", "/").replace("~0", "~")
+        # Handle URI percent-encoding and JSON pointer escaping
+        cleaned = unquote(part).replace("~1", "/").replace("~0", "~")
         if isinstance(current, dict):
             if cleaned not in current:
                 return _MISSING
