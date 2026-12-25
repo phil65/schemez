@@ -1,12 +1,15 @@
 """Client code and stubs for a set of tools (``ToolsetCodeGenerator``)."""
 
 import ast
-from typing import Literal
+import sys
+import types
+from typing import Any, Literal
 
 from pydantic import BaseModel
 import pytest
 
-from schemez import ToolsetCodeGenerator
+from schemez import ToolCodeGenerator, ToolsetCodeGenerator, create_schema
+from schemez.bind_kwargs import BoundFunction
 
 
 pytest.importorskip("oxmodel")
@@ -177,3 +180,129 @@ def test_return_models_with_the_same_name() -> None:
     exec(ToolsetCodeGenerator.from_schemas(schemas).generate_return_models(), namespace)
     assert list(namespace["GetUserResponse"].model_fields) == ["get_user"]
     assert list(namespace["GetUserResponse_2"].model_fields) == ["getUser"]
+
+
+@pytest.mark.parametrize("args_format", ["explicit", "model"])
+@pytest.mark.parametrize("output_type", ["implementation", "stubs"])
+def test_generate_mcp_code_compiles_and_uses_configured_server(
+    args_format: Literal["explicit", "model"],
+    output_type: Literal["implementation", "stubs"],
+) -> None:
+    async def hello(name: str) -> str:
+        """Hello."""
+        return name
+
+    gen = ToolsetCodeGenerator.from_callables([hello])
+    code = gen.generate_mcp_code({"srv": "http://x/mcp"}, args_format, output_type)
+    compile(code, "<mcp>", "exec")
+    if output_type == "implementation":
+        assert 'call_mcp_tool("srv", "hello"' in code
+        assert "http://localhost:8000" not in code
+
+    with pytest.raises(ValueError, match="server_name is required"):
+        gen.generate_mcp_code({"a": "http://a", "b": "http://b"})
+    multi = gen.generate_mcp_code({"a": "http://a", "b": "http://b"}, server_name="b")
+    compile(multi, "<mcp-multi>", "exec")
+    assert 'call_mcp_tool("b", "hello"' in multi
+
+
+async def test_routes_and_clients_support_lists_dicts_models_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    import httpx2
+
+    class Item(BaseModel):
+        label: str
+
+    def tag(names: list[str], meta: dict[str, int], item: Item, limit: int = 10) -> dict[str, Any]:
+        return {
+            "names": names,
+            "meta": meta,
+            "item": item.model_dump() if isinstance(item, BaseModel) else item,
+            "limit": limit,
+        }
+
+    def opt(limit: int | None = 5) -> dict[str, int | None]:
+        return {"limit": limit}
+
+    def kw(*, a: int = 1, b: int) -> int:
+        return a + b
+
+    def boom(sql: str) -> str:
+        raise ConnectionError("database is down")
+
+    app = FastAPI()
+    gen = ToolsetCodeGenerator.from_callables([tag, opt, kw, boom])
+    gen.add_all_routes(app)
+
+    class LocalClient(httpx2.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(
+                transport=httpx2.ASGITransport(app=app, raise_app_exceptions=False), **kwargs
+            )
+
+    def load(fmt: Literal["explicit", "model"]) -> types.ModuleType:
+        mod_name = f"_test_client_{fmt}"
+        mod = types.ModuleType(mod_name)
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+        exec(compile(gen.generate_code(args_format=fmt), mod_name, "exec"), mod.__dict__)
+        mod.httpx2 = types.SimpleNamespace(  # type: ignore[attr-defined]
+            AsyncClient=LocalClient,
+            HTTPStatusError=httpx2.HTTPStatusError,
+            Response=httpx2.Response,
+        )
+        return mod
+
+    exp = load("explicit")
+    mdl = load("model")
+
+    expected = {"names": ["a", "b"], "meta": {"x": 1}, "item": {"label": "ok"}, "limit": 10}
+    assert await exp.tag(names=["a", "b"], meta={"x": 1}, item={"label": "ok"}) == expected
+    assert (
+        await mdl.tag(mdl.TagInput(names=["a", "b"], meta={"x": 1}, item={"label": "ok"}))
+        == expected
+    )
+    assert await mdl.opt(mdl.OptInput(limit=None)) == {"limit": 5}
+    assert await exp.kw(b=2) == 3  # noqa: PLR2004
+
+    with pytest.raises(httpx2.HTTPStatusError, match="database is down"):
+        await exp.boom(sql="SELECT 1")
+    with pytest.raises(httpx2.HTTPStatusError, match="database is down"):
+        await mdl.boom(mdl.BoomInput(sql="SELECT 1"))
+
+
+def test_route_handles_errors_async_callable_objects_bound_and_posonly() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    def failing(sql: str) -> str:
+        raise ConnectionError("database is down")
+
+    class Echo:
+        async def __call__(self, text: str) -> str:
+            return text
+
+    async def greet_async(prefix: str, text: str) -> str:
+        return f"{prefix}:{text}"
+
+    def add(a: int, b: int, /) -> int:
+        return a + b
+
+    app = FastAPI()
+    for name, fn in {
+        "failing": failing,
+        "echo": Echo(),
+        "bound": BoundFunction(greet_async, prefix="hi"),
+        "add": add,
+    }.items():
+        ToolCodeGenerator(create_schema(fn, name_override=name), fn, name).add_route_to_app(app)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    err = client.get("/tools/failing?sql=x")
+    assert err.status_code == 500  # noqa: PLR2004
+    assert "database is down" in err.json()["detail"]
+
+    assert client.get("/tools/echo?text=hello").json() == {"result": "hello"}
+    assert client.get("/tools/bound?text=world").json() == {"result": "hi:world"}
+    assert client.get("/tools/add?a=1&b=2").json() == {"result": 3}

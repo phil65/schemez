@@ -89,7 +89,7 @@ class HttpToolExecutor:
         """Generate HTTP wrapper function (without `input` for a tool without parameters)."""
         name = schema.name
         params = f"input: {input_class_name}" if input_class_name else ""
-        payload = "input.model_dump()" if input_class_name else "{}"
+        payload = 'input.model_dump(mode="json")' if input_class_name else "{}"
         args_doc = "\n    Args:\n        input: Function parameters\n" if input_class_name else ""
 
         return f'''
@@ -106,8 +106,17 @@ async def {name}({params}) -> str:
             json={payload},
             timeout=30.0
         )
-        response.raise_for_status()
-        return response.text
+        if response.is_error:
+            detail = response.text
+            try:
+                body = response.json()
+                if isinstance(body, dict) and "detail" in body:
+                    detail = str(body["detail"])
+            except Exception:
+                pass
+            msg = f"Tool error ({{response.status_code}}): {{detail}}"
+            raise httpx2.HTTPStatusError(msg, request=response.request, response=response)
+        return response.json()
 '''
 
     async def generate_tools_code(self) -> str:

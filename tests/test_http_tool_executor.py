@@ -426,3 +426,40 @@ async def test_input_models_of_similar_tools(mock_handler: MockToolHandler):
     for name, field in (("get_user", "list"), ("getUser", "str")):
         model = tools[name].__annotations__["input"]
         assert model.model_validate({field: ["x"]}).model_dump() == {field: ["x"]}
+
+
+async def test_client_serializes_dates_and_returns_decoded_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx2
+
+    schema = {
+        "name": "add_event",
+        "parameters": {
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": {"type": "string"},
+                "day": {"type": "string", "format": "date"},
+            },
+        },
+    }
+
+    async def handler(name: str, arguments: Any) -> str:
+        return f"line 1\n{arguments.title} {arguments.day}"
+
+    executor = HttpToolExecutor([schema], handler, base_url="http://test")
+    app = await executor.generate_server_app()
+    funcs = await executor.get_tool_functions()
+    add_event = funcs["add_event"]
+    input_cls = add_event.__globals__["AddEventInput"]
+
+    orig_client = httpx2.AsyncClient
+
+    class LocalClient(orig_client):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(transport=httpx2.ASGITransport(app=app), **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", LocalClient)
+    result = await add_event(input_cls(title="Launch", day="2026-01-01"))
+    assert result == "line 1\nLaunch 2026-01-01"
