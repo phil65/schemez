@@ -1,6 +1,7 @@
 """Tests for tool schemas with references, `allOf` and untyped properties."""
 
 from enum import Enum
+import json
 from typing import Any
 
 from pydantic import BaseModel, TypeAdapter
@@ -123,6 +124,70 @@ def test_all_of_is_merged() -> None:
             "name": {"type": "string"},
         },
         "required": ["id"],
+    }
+
+
+def test_definitions_that_use_each_other_stay_small() -> None:
+    """Copies would double the size with each of the 20 levels."""
+    defs: dict[str, Any] = {
+        f"M{i}": {
+            "type": "object",
+            "properties": {side: {"$ref": f"#/$defs/M{i + 1}"} for side in ("left", "right")},
+        }
+        for i in range(20)
+    }
+    defs["M20"] = {"type": "string"}
+    cleaned = clean({"a": {"$ref": "#/$defs/M0"}}, **{"$defs": defs})
+    assert len(json.dumps(cleaned)) < 20_000  # noqa: PLR2004
+
+    prop, depth = cleaned["properties"]["a"], 0
+    while prop != {"type": "string"}:
+        if "$ref" in prop:
+            prop = cleaned["$defs"][prop["$ref"].removeprefix("#/$defs/")]
+        prop, depth = prop["properties"]["right"], depth + 1
+    assert depth == 20  # noqa: PLR2004
+
+
+@pytest.mark.parametrize("in_definition", [False, True])
+def test_true_and_false_as_schema(in_definition: bool) -> None:
+    """`true` is any value (Rust's schemars writes it), `false` no value."""
+    text = {"type": "string"}
+    properties: dict[str, Any] = {
+        "any": True,
+        "forbidden": False,
+        "items": {"type": "array", "items": True},
+        "empty": {"type": "array", "items": False},
+        "pair": {"type": "array", "prefixItems": [text, text], "items": False},
+        "any_of": {"anyOf": [True, text]},
+        "any_of_false": {"anyOf": [False, text]},
+        "nullable": {"oneOf": [True, {"type": "null"}]},
+        "all_of": {"allOf": [True, text]},
+        "all_of_false": {"allOf": [False, text]},
+        "map": {"type": "object", "additionalProperties": True},
+        "closed": {"type": "object", "additionalProperties": False},
+        "ref": {"$ref": "#/$defs/Any"},
+        "ref_false": {"$ref": "#/$defs/Never"},
+    }
+    defs = {"Any": True, "Never": False, "Entry": {"type": "object", "properties": properties}}
+    if in_definition:
+        cleaned = clean({"entry": {"$ref": "#/$defs/Entry"}}, **{"$defs": defs})
+        result = cleaned["properties"]["entry"]["properties"]
+    else:
+        result = clean(properties, **{"$defs": defs})["properties"]
+    assert result == {
+        "any": {},
+        "items": {"type": "array", "items": {}},
+        "empty": {"type": "array", "items": {"not": {}}},
+        "pair": {"type": "array", "items": {}},
+        "any_of": {"anyOf": [{}, text]},
+        "any_of_false": text,
+        "nullable": {},
+        "all_of": text,
+        "all_of_false": {"type": "string", "not": {}},
+        "map": {"type": "object", "properties": {}, "additionalProperties": True},
+        "closed": {"type": "object", "properties": {}, "additionalProperties": False},
+        "ref": {},
+        "ref_false": {"not": {}},
     }
 
 

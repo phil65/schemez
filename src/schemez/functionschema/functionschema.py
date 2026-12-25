@@ -27,7 +27,7 @@ from schemez.functionschema.typedefs import (
     OpenAIFunctionTool,
     SchemaRefs,
     ToolParameters,
-    clean_property,
+    clean_properties,
 )
 from schemez.helpers import get_object_name, jsonschema_to_code, to_class_name
 from schemez.introspection import get_resolved_hints, get_signature
@@ -35,8 +35,6 @@ from schemez.introspection import get_resolved_hints, get_signature
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from schemez.functionschema.typedefs import Property
 
 
 logger = log.get_logger(__name__)
@@ -245,9 +243,7 @@ class FunctionSchema(pydantic.BaseModel):
         # Clean up properties that have advanced JSON Schema features
         properties = param_dict.get("properties", {})
         refs = SchemaRefs(param_dict)
-        cleaned_props: dict[str, Property] = {}
-        for prop_name, prop in properties.items():
-            cleaned_props[prop_name] = clean_property(prop, refs=refs)
+        cleaned_props = clean_properties(properties, refs)
         required = param_dict.get("required", [])
         if not isinstance(required, list):
             msg = "Schema required field must be a list"
@@ -255,7 +251,7 @@ class FunctionSchema(pydantic.BaseModel):
         parameters: ToolParameters = {"type": "object", "properties": cleaned_props}
         if required:
             parameters["required"] = required
-        if refs.defs:  # recursive types
+        if refs.defs:  # recursive and large shared types
             parameters["$defs"] = refs.defs
         return cls(
             name=name,

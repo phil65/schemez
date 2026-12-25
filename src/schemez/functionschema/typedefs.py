@@ -1,3 +1,4 @@
+from collections import Counter
 import functools
 import inspect
 import re
@@ -10,7 +11,7 @@ from schemez.jsonschema_utils import create_resolver, merge_schemas
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
 
 class PropertyBase(TypedDict, total=False):
@@ -53,7 +54,7 @@ ToolParameters = TypedDict(
         "type": Literal["object"],
         "properties": dict[str, Any],
         "required": NotRequired[list[str]],
-        # Definitions of recursive types, referenced as `#/$defs/<name>`.
+        # Definitions of recursive and large shared types, referenced as `#/$defs/<name>`.
         "$defs": NotRequired[dict[str, Any]],
     },
 )
@@ -146,19 +147,25 @@ def _create_object_property(
     return prop
 
 
+MAX_COPIED_SIZE = 4_000
+"""Characters up to which a definition used more than once is copied to every use."""
+
+
 class SchemaRefs:
     """The `$ref` s of a schema, to replace them while its properties are cleaned.
 
-    A reference becomes the cleaned schema it points to. Only a recursive type stays a
-    reference, its cleaned definition is in `defs`.
+    A reference becomes the cleaned schema it points to. Those to recursive types and to
+    large ones with several uses stay (copies of definitions that use each other twice
+    would double the size with every level), the cleaned definitions are in `defs`.
     """
 
     def __init__(self, schema: Mapping[str, Any]) -> None:
         self._schema = schema
         self.defs: dict[str, Any] = {}
-        self._names: dict[int, str] = {}  # of recursive definitions, by id of the target
+        self._names: dict[int, str] = {}  # of those in `defs`, by id of the target
         self._active: set[int] = set()
         self._cleaned: dict[int, Property] = {}
+        self._uses = Counter(_iter_refs(schema))
 
     @functools.cached_property
     def _resolver(self) -> Any:
@@ -171,21 +178,38 @@ class SchemaRefs:
             target = self._resolver.lookup(ref).contents
         except referencing.exceptions.Unresolvable:
             return cast(Property, {})
-        if not isinstance(target, dict):  # `true`
-            return cast(Property, {})
+        if not isinstance(target, dict):
+            return clean_property(target is not False)
         key = id(target)
-        if key in self._active and key not in self._names:
-            name = re.sub(r"[^\w.-]", "", ref.rsplit("/", 1)[-1]) or "Model"
-            self._names[key] = unique_name(name, self._names.values())
-        if key not in self._active and key not in self._cleaned:
+        if key in self._active:
+            self._set_name(key, ref)
+        elif key not in self._cleaned:
             self._active.add(key)
-            self._cleaned[key] = clean_property(target, refs=self)
+            self._cleaned[key] = cleaned = clean_property(target, refs=self)
             self._active.remove(key)
+            if self._uses[ref] > 1 and len(str(cleaned)) > MAX_COPIED_SIZE:
+                self._set_name(key, ref)
             if key in self._names:
-                self.defs[self._names[key]] = self._cleaned[key]
+                self.defs[self._names[key]] = cleaned
         if key in self._names:
             return cast(Property, {"$ref": f"#/$defs/{self._names[key]}"})
         return self._cleaned[key]
+
+    def _set_name(self, key: int, ref: str) -> None:
+        if key not in self._names:
+            name = re.sub(r"[^\w.-]", "", ref.rsplit("/", 1)[-1]) or "Model"
+            self._names[key] = unique_name(name, self._names.values())
+
+
+def _iter_refs(schema: Any) -> Iterator[str]:
+    """Every `$ref` in a schema."""
+    if isinstance(schema, dict):
+        if isinstance(ref := schema.get("$ref"), str):
+            yield ref
+        schema = list(schema.values())
+    if isinstance(schema, list):
+        for item in schema:
+            yield from _iter_refs(item)
 
 
 def _type_of_values(values: list[Any]) -> str | None:
@@ -199,7 +223,7 @@ def _type_of_values(values: list[Any]) -> str | None:
 
 def _merge_cleaned(parts: list[Property]) -> Property:
     """The parts of an `allOf` as one property."""
-    if len(parts) > 1 and any("$ref" in part for part in parts):  # a recursive type
+    if len(parts) > 1 and any("$ref" in part for part in parts):  # its target is in `$defs`
         return cast(Property, {"allOf": parts})
     result = functools.reduce(merge_schemas, cast(list[dict[str, Any]], parts), {})
     for name, prop in result.get("properties", {}).items():
@@ -214,7 +238,7 @@ def _clean_reference(prop: dict[str, Any], description: str | None, refs: Schema
         result = refs.clean(prop["$ref"]).copy()
     else:
         rest = {k: v for k, v in prop.items() if k not in {"allOf", "description", "default"}}
-        parts = [rest, *(part for part in prop["allOf"] if isinstance(part, dict))]
+        parts = [rest, *(part for part in prop["allOf"] if isinstance(part, dict | bool))]
         cleaned = [clean_property(part, refs=refs) for part in parts]
         result = _merge_cleaned([part for part in cleaned if part != {}]).copy()
     if description is not None:
@@ -224,21 +248,28 @@ def _clean_reference(prop: dict[str, Any], description: str | None, refs: Schema
     return result
 
 
-def clean_property(
-    prop: dict[str, Any],
+def clean_properties(properties: Mapping[str, Any], refs: SchemaRefs) -> dict[str, Property]:
+    """Clean the properties of an object, without those that must not be given (`false`)."""
+    return {k: clean_property(v, refs=refs) for k, v in properties.items() if v is not False}
+
+
+def clean_property(  # noqa: PLR0911
+    prop: dict[str, Any] | bool,
     description: str | None = None,
     refs: SchemaRefs | None = None,
 ) -> Property:
     """Convert complex schema properties to simple OpenAI-compatible types.
 
     Args:
-        prop: Complex property definition
+        prop: Complex property definition, or `True` (any value) / `False` (no value)
         description: Optional property description
         refs: References of the schema with the property (default: those of `prop` itself)
 
     Returns:
         Simplified Property compatible with OpenAI
     """
+    if isinstance(prop, bool):
+        return cast(Property, {} if prop else {"not": {}})
     description = description or prop.get("description")
     refs = refs or SchemaRefs(prop)
     if "$ref" in prop or isinstance(prop.get("allOf"), list):
@@ -248,7 +279,8 @@ def clean_property(
         rest = {k: v for k, v in prop.items() if k != "type"}
         return clean_property({**rest, "anyOf": members}, description, refs)
     if "anyOf" in prop or "oneOf" in prop:
-        subschemas = [s for s in prop.get("anyOf", prop.get("oneOf", [])) if isinstance(s, dict)]
+        options = prop.get("anyOf", prop.get("oneOf", []))
+        subschemas = [{} if s is True else s for s in options if s is True or isinstance(s, dict)]
         members = [s for s in subschemas if s.get("type") != "null"]
         nullable = len(members) < len(subschemas)
         default = None if nullable else prop.get("default")
@@ -271,7 +303,9 @@ def clean_property(
 
     if prop.get("type") == "array" or ("type" not in prop and "items" in prop):
         items = prop.get("items", {"type": "string"})
-        if isinstance(items, dict):
+        if items is False and "prefixItems" in prop:  # no items but those
+            items = True
+        if isinstance(items, dict | bool):
             items = clean_property(items, refs=refs)
         return _create_array_property(
             items=items,
@@ -279,8 +313,7 @@ def clean_property(
         )
 
     if prop.get("type") == "object" or ("type" not in prop and "properties" in prop):
-        sub_props = prop.get("properties", {})
-        cleaned_props = {name: clean_property(p, refs=refs) for name, p in sub_props.items()}
+        cleaned_props = clean_properties(prop.get("properties", {}), refs)
         additional = prop.get("additionalProperties")
         if isinstance(additional, dict):
             additional = clean_property(additional, refs=refs)
