@@ -2,7 +2,7 @@
 
 [project]
 name = "schemez"
-version = "4.0.0"
+version = "4.0.1"
 description = "Pydantic toolkit for function schemas, JSON Schema to model conversion, tool code generation and config models"
 readme = "README.md"
 requires-python = ">=3.14"
