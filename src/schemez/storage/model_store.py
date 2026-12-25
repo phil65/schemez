@@ -5,10 +5,14 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self, cast, get_args, get_origin
+import types
+import typing
+from typing import TYPE_CHECKING, Annotated, Any, Self, Union, cast, get_args, get_origin
 
-from pydantic import BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
-from pydantic_core import to_jsonable_python
+from pydantic import AwareDatetime, BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
+from pydantic_core import PydanticUndefined, to_jsonable_python
+
+from schemez.helpers import unique_name
 
 
 if TYPE_CHECKING:
@@ -30,11 +34,78 @@ TYPE_MAP: dict[type, str] = {
 }
 
 META_TABLE = "_model_meta"
+DEFAULT_PK_COLUMN = "_rowid"
 
 
 def _quote(identifier: str) -> str:
     """Quote an SQL identifier (table or column name)."""
     return '"' + identifier.replace('"', '""') + '"'
+
+
+def _sql_literal(value: Any) -> str:
+    """Format a serialized SQLite value as a SQL literal for `ALTER TABLE ... DEFAULT`."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int | float):
+        return repr(value)
+    if isinstance(value, bytes):
+        return f"X'{value.hex()}'"
+    text = str(value).replace("'", "''")
+    return f"'{text}'"
+
+
+def _unwrap_annotation(annotation: Any) -> Any:
+    """Unwrap `TypeAliasType`, `NewType`, and `Annotated`."""
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+            continue
+        if isinstance(annotation, typing.NewType):
+            annotation = annotation.__supertype__
+            continue
+        if get_origin(annotation) is Annotated:
+            annotation = get_args(annotation)[0]
+            continue
+        return annotation
+
+
+def _replace_aware_datetime(ann: Any, seen: set[type] | None = None) -> Any:  # noqa: PLR0911
+    """Replace `AwareDatetime` with `datetime` in a reconstructed model and its nested models."""
+    if seen is None:
+        seen = set()
+    if ann is AwareDatetime:
+        return datetime
+    if isinstance(ann, type) and issubclass(ann, BaseModel):
+        if ann not in seen:
+            seen.add(ann)
+            changed = False
+            for field in ann.model_fields.values():
+                new_ann = _replace_aware_datetime(field.annotation, seen)
+                if new_ann is not field.annotation:
+                    field.annotation = new_ann
+                    changed = True
+            if changed:
+                ann.model_rebuild(force=True)
+        return ann
+    origin = get_origin(ann)
+    args = get_args(ann)
+    if not args or origin is None:
+        return ann
+    if origin is Annotated:
+        new_inner = _replace_aware_datetime(args[0], seen)
+        if new_inner is args[0]:
+            return ann
+        return Annotated[new_inner, *args[1:]]
+    new_args = tuple(_replace_aware_datetime(a, seen) for a in args)
+    if new_args == args:
+        return ann
+    if origin is Union or origin is types.UnionType:
+        return Union[new_args]  # noqa: UP007
+    if isinstance(ann, types.GenericAlias):
+        return types.GenericAlias(origin, new_args)
+    return origin[new_args]
 
 
 def _get_sqlite_type(annotation: Any) -> tuple[str, bool]:
@@ -43,6 +114,11 @@ def _get_sqlite_type(annotation: Any) -> tuple[str, bool]:
     Returns:
         Tuple of (sqlite_type, is_nullable)
     """
+    annotation = _unwrap_annotation(annotation)
+
+    if annotation is Any or annotation is object or annotation is type(None):
+        return "TEXT", True
+
     origin = get_origin(annotation)
 
     # Handle Optional (Union with None) / X | None
@@ -52,7 +128,7 @@ def _get_sqlite_type(annotation: Any) -> tuple[str, bool]:
     args = get_args(annotation)
 
     # Check for Optional pattern: Union[X, None] or X | None
-    if args and type(None) in args:
+    if origin in {Union, types.UnionType} and type(None) in args:
         non_none_args = [a for a in args if a is not type(None)]
         if len(non_none_args) == 1:
             inner_type, _ = _get_sqlite_type(non_none_args[0])
@@ -70,10 +146,12 @@ def _get_sqlite_type(annotation: Any) -> tuple[str, bool]:
 
 def _is_complex_type(annotation: Any) -> bool:
     """Check if a type needs JSON serialization."""
+    annotation = _unwrap_annotation(annotation)
+    origin = get_origin(annotation)
     args = get_args(annotation)
 
     # Handle Optional
-    if args and type(None) in args:
+    if origin in {Union, types.UnionType} and type(None) in args:
         non_none_args = [a for a in args if a is not type(None)]
         if len(non_none_args) == 1:
             return _is_complex_type(non_none_args[0])
@@ -85,8 +163,8 @@ def _is_complex_type(annotation: Any) -> bool:
 def _dump_json(value: Any, annotation: Any) -> str:
     """JSON of a value with types only pydantic can dump."""
     adapter = TypeAdapter(annotation)
-    text = json.dumps(adapter.dump_python(value, mode="json"))
-    for secret in _iter_secrets(adapter.dump_python(value)):
+    text = json.dumps(adapter.dump_python(value, mode="json", by_alias=False))
+    for secret in _iter_secrets(adapter.dump_python(value, by_alias=False)):
         # Unless a serializer of its own writes the value, only "**********" would be stored.
         if (masked := to_jsonable_python(secret)) and masked in text:
             msg = f"Can't store a {type(secret).__name__}: its value would be lost"
@@ -113,7 +191,7 @@ def _serialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
 
     if _is_complex_type(annotation):
         if isinstance(value, BaseModel):
-            return value.model_dump_json()
+            return _dump_json(value, type(value))
         try:
             return json.dumps(value)
         except TypeError:  # an enum, a UUID, a list of models, ...
@@ -137,18 +215,24 @@ def _deserialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
     if value is None:
         return None
 
+    annotation = _unwrap_annotation(annotation)
+    origin = get_origin(annotation)
     args = get_args(annotation)
 
     # Handle Optional
-    if args and type(None) in args:
+    if origin in {Union, types.UnionType} and type(None) in args:
         non_none_args = [a for a in args if a is not type(None)]
         if len(non_none_args) == 1:
             return _deserialize_value(value, non_none_args[0])
 
-    # Handle datetime/date stored as TEXT
+    # Handle datetime/date stored as TEXT (or JSON-quoted string from AwareDatetime)
     if annotation is datetime:
+        if isinstance(value, str) and value.startswith('"'):
+            value = json.loads(value)
         return datetime.fromisoformat(value)
     if annotation is date:
+        if isinstance(value, str) and value.startswith('"'):
+            value = json.loads(value)
         return date.fromisoformat(value)
 
     # Handle bool stored as INTEGER
@@ -160,10 +244,10 @@ def _deserialize_value(value: Any, annotation: Any) -> Any:  # noqa: PLR0911
         data = json.loads(value) if isinstance(value, str) else value
         # Check if it's a BaseModel subclass
         actual_type = annotation
-        if args and type(None) in args:
+        if origin in {Union, types.UnionType} and type(None) in args:
             non_none = [a for a in args if a is not type(None)]
             if non_none:
-                actual_type = non_none[0]
+                actual_type = _unwrap_annotation(non_none[0])
         if isinstance(actual_type, type) and issubclass(actual_type, BaseModel):
             return actual_type.model_validate(data, by_name=True)
         return data
@@ -217,6 +301,7 @@ class ModelStore[T: BaseModel]:
         self._model_type: type[T] | None = model_type
         self._table_name = table_name
         self._columns: list[tuple[str, str, bool, Any]] | None = None
+        self._pk_column: str = DEFAULT_PK_COLUMN
         self._import_path: str | None = None
         self._write_lock = asyncio.Lock()
 
@@ -231,16 +316,19 @@ class ModelStore[T: BaseModel]:
         else:
             self._table_name = table_name or model_type.__name__.lower()
             self._columns = self._build_column_definitions()
+            field_names_lower = {name.lower() for name, _, _, _ in self._columns}
+            self._pk_column = unique_name(DEFAULT_PK_COLUMN, field_names_lower)
             module = model_type.__module__
             if module != "__main__":
                 self._import_path = f"{module}.{model_type.__name__}"
 
     @classmethod
-    async def open(cls, path: str | Path) -> ModelStore[BaseModel]:
+    async def open(cls, path: str | Path, table_name: str | None = None) -> ModelStore[BaseModel]:
         """Open an existing database and reconstruct the model from stored schema.
 
         Args:
             path: Path to existing SQLite database
+            table_name: Optional table name when a database stores multiple models
 
         Returns:
             ModelStore with reconstructed model type
@@ -254,7 +342,7 @@ class ModelStore[T: BaseModel]:
             msg = f"Database not found: {path}"
             raise FileNotFoundError(msg)
 
-        return cls(model_type=None, path=path)  # ty: ignore[invalid-explicit-return]
+        return cls(model_type=None, path=path, table_name=table_name)  # ty: ignore[invalid-explicit-return]
 
     @property
     def model_type(self) -> type[T]:
@@ -300,12 +388,49 @@ class ModelStore[T: BaseModel]:
             msg = "Columns not initialized"
             raise RuntimeError(msg)
 
-        column_defs = ["id INTEGER PRIMARY KEY AUTOINCREMENT"]
+        column_defs = [f"{_quote(self._pk_column)} INTEGER PRIMARY KEY AUTOINCREMENT"]
         for name, sqlite_type, is_nullable, _ in self._columns:
             null_clause = "" if is_nullable else " NOT NULL"
             column_defs.append(f"{_quote(name)} {sqlite_type}{null_clause}")
         columns_sql = ", ".join(column_defs)
         return f"CREATE TABLE IF NOT EXISTS {self._quoted_table} ({columns_sql})"
+
+    async def _sync_table_schema(self, conn: aiosqlite.Connection) -> None:
+        """Detect existing PK column and add missing columns with defaults to an existing table."""
+        if self._columns is None or self._model_type is None:
+            return
+        cursor = await conn.execute(f"PRAGMA table_info({self._quoted_table})")
+        table_info = list(await cursor.fetchall())
+        if not table_info:
+            return
+
+        existing_cols = {row[1] for row in table_info}
+        existing_cols_lower = {name.lower() for name in existing_cols}
+        for row in table_info:
+            if row[5] == 1:  # pk flag
+                self._pk_column = row[1]
+                break
+
+        for name, sqlite_type, is_nullable, annotation in self._columns:
+            if name in existing_cols or name.lower() in existing_cols_lower:
+                continue
+            field_info = self._model_type.model_fields[name]
+            if field_info.is_required():
+                msg = (
+                    f"Table {self._table_name!r} is missing required column {name!r} "
+                    f"and field has no default value"
+                )
+                raise ValueError(msg)
+            default_val = field_info.get_default(call_default_factory=True)
+            if default_val is PydanticUndefined:
+                default_val = None
+            serialized = _serialize_value(default_val, annotation)
+            null_clause = "" if (is_nullable or serialized is None) else " NOT NULL"
+            default_sql = _sql_literal(serialized)
+            await conn.execute(
+                f"ALTER TABLE {self._quoted_table} "
+                f"ADD COLUMN {_quote(name)} {sqlite_type}{null_clause} DEFAULT {default_sql}"
+            )
 
     def _create_meta_table_sql(self) -> str:
         """Generate CREATE TABLE SQL for metadata."""
@@ -318,30 +443,30 @@ class ModelStore[T: BaseModel]:
 
     async def _store_schema(self, conn: aiosqlite.Connection) -> None:
         """Store the model's JSON schema in the metadata table."""
-        if self._model_type is None:
+        if self._model_type is None or self._table_name is None:
             return
 
-        schema = self._model_type.model_json_schema()
+        schema = self._model_type.model_json_schema(by_alias=False)
         model_name = self._model_type.__name__
         module = self._model_type.__module__
         import_path = f"{module}.{model_name}" if module != "__main__" else None
+        schema_json = json.dumps(schema)
 
-        await conn.execute(
-            f"INSERT OR REPLACE INTO {META_TABLE} (key, value) VALUES (?, ?)",
-            ("schema", json.dumps(schema)),
-        )
-        await conn.execute(
-            f"INSERT OR REPLACE INTO {META_TABLE} (key, value) VALUES (?, ?)",
+        entries: list[tuple[str, str]] = [
+            ("schema", schema_json),
             ("model_name", model_name),
-        )
-        await conn.execute(
-            f"INSERT OR REPLACE INTO {META_TABLE} (key, value) VALUES (?, ?)",
             ("table_name", self._table_name),
-        )
+            (f"table:{self._table_name}:schema", schema_json),
+            (f"table:{self._table_name}:model_name", model_name),
+        ]
         if import_path:
+            entries.append(("import_path", import_path))
+            entries.append((f"table:{self._table_name}:import_path", import_path))
+
+        for key, value in entries:
             await conn.execute(
                 f"INSERT OR REPLACE INTO {META_TABLE} (key, value) VALUES (?, ?)",
-                ("import_path", import_path),
+                (key, value),
             )
 
     async def _load_schema(self, conn: aiosqlite.Connection) -> None:
@@ -359,27 +484,46 @@ class ModelStore[T: BaseModel]:
             msg = "Database has no metadata table. Cannot reconstruct model."
             raise ValueError(msg)
 
-        # Load schema and model name
-        cursor = await conn.execute(
-            f"SELECT key, value FROM {META_TABLE} WHERE key IN (?, ?, ?, ?)",
-            ("schema", "model_name", "table_name", "import_path"),
-        )
-        rows = await cursor.fetchall()
-        meta = {row[0]: row[1] for row in rows}
+        cursor = await conn.execute(f"SELECT key, value FROM {META_TABLE}")
+        meta = {row[0]: row[1] for row in await cursor.fetchall()}
 
-        if "schema" not in meta:
-            msg = "No schema found in database metadata"
-            raise ValueError(msg)
+        requested = self._table_name
+        if requested is not None:
+            prefix = f"table:{requested}:"
+            if f"{prefix}schema" in meta:
+                schema_raw = meta[f"{prefix}schema"]
+                model_name = meta.get(f"{prefix}model_name", "DynamicModel")
+                self._import_path = meta.get(f"{prefix}import_path")
+            elif meta.get("table_name") == requested and "schema" in meta:
+                schema_raw = meta["schema"]
+                model_name = meta.get("model_name", "DynamicModel")
+                self._import_path = meta.get("import_path")
+            else:
+                msg = f"No schema found for table {requested!r}"
+                raise ValueError(msg)
+        else:
+            if "schema" not in meta:
+                msg = "No schema found in database metadata"
+                raise ValueError(msg)
+            schema_raw = meta["schema"]
+            model_name = meta.get("model_name", "DynamicModel")
+            self._table_name = meta.get("table_name", model_name.lower())
+            self._import_path = meta.get("import_path")
 
-        schema = json.loads(meta["schema"])
-        model_name = meta.get("model_name", "DynamicModel")
-        self._table_name = meta.get("table_name", model_name.lower())
-        self._import_path = meta.get("import_path")
+        schema = json.loads(schema_raw)
 
-        # Reconstruct the model class
+        # Reconstruct the model class and allow naive & aware datetimes
         model = oxmodel.load(schema, class_name=to_class_name(model_name))
+        _replace_aware_datetime(model)
         self._model_type = cast("type[T]", model)
         self._columns = self._build_column_definitions()
+
+        # Detect the existing table's primary key column (legacy `id` or `_rowid`)
+        cursor = await conn.execute(f"PRAGMA table_info({self._quoted_table})")
+        for row in await cursor.fetchall():
+            if row[5] == 1:
+                self._pk_column = row[1]
+                break
 
     async def __aenter__(self) -> Self:
         """Open connection and create/load table."""
@@ -395,6 +539,7 @@ class ModelStore[T: BaseModel]:
                 # Creating new or opening with known type
                 await conn.execute(self._create_meta_table_sql())
                 await conn.execute(self._create_table_sql())
+                await self._sync_table_schema(conn)
                 await self._store_schema(conn)
                 await conn.commit()
         except BaseException:
@@ -515,7 +660,7 @@ class ModelStore[T: BaseModel]:
             The model instance, or None if not found
         """
         conn = self._ensure_connected()
-        sql = f"SELECT * FROM {self._quoted_table} WHERE id = ?"
+        sql = f"SELECT * FROM {self._quoted_table} WHERE {_quote(self._pk_column)} = ?"
         cursor = await conn.execute(sql, (row_id,))
         row = await cursor.fetchone()
         if row is None:
@@ -543,7 +688,7 @@ class ModelStore[T: BaseModel]:
         Returns:
             True if a row was deleted, False otherwise
         """
-        sql = f"DELETE FROM {self._quoted_table} WHERE id = ?"
+        sql = f"DELETE FROM {self._quoted_table} WHERE {_quote(self._pk_column)} = ?"
         async with self._transaction() as conn:
             cursor = await conn.execute(sql, (row_id,))
             return cursor.rowcount > 0
