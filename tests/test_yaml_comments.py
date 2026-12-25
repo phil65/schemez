@@ -412,3 +412,51 @@ def test_saved_file_has_no_null_for_a_default_of_none(tmp_path: Path) -> None:
     assert loaded.by_name == {"a": item, "b": None}
     assert loaded.items == [item]
     assert loaded.pair == (None, item)
+
+
+def test_secrets_omitted_by_default_and_plain_when_included(tmp_path: Path) -> None:
+    from pydantic import SecretStr
+    import yaml
+
+    class Provider(Schema):
+        api_key: SecretStr | None = None
+
+    class App(Schema):
+        name: str = "demo"
+        provider: Provider = Provider()
+
+    app = App(provider=Provider(api_key=SecretStr("REAL-KEY")))
+    for mode in ("python", "json"):
+        dumped = app.model_dump_yaml(mode=mode)
+        assert "REAL-KEY" not in dumped
+        assert "**********" not in dumped
+        assert yaml.safe_load(dumped) == {"name": "demo", "provider": {}}
+
+    dumped_with_secrets = app.model_dump_yaml(include_secrets=True)
+    assert yaml.safe_load(dumped_with_secrets) == {
+        "name": "demo",
+        "provider": {"api_key": "REAL-KEY"},
+    }
+    assert App.from_yaml(dumped_with_secrets) == app
+
+    path = tmp_path / "app.yml"
+    app.save(path)
+    assert "REAL-KEY" not in path.read_text("utf-8")
+    assert yaml.safe_load(path.read_text("utf-8")) == {"name": "demo", "provider": {}}
+
+
+def test_aliased_schema_roundtrips_yaml_and_keeps_comments(tmp_path: Path) -> None:
+    class Config(Schema):
+        user_name: str = Field(default="nobody", alias="userName", description="Who it is")
+        port: int = 1
+
+    config = Config.from_yaml("userName: phil")
+    commented = config.model_dump_yaml(comments=True)
+    assert "userName: phil  # Who it is" in commented
+    assert Config.from_yaml(commented) == config
+
+    path = tmp_path / "config.yaml"
+    config.save(path)
+    assert Config.from_yaml(path.read_text("utf-8")) == config
+    # Legacy files written with field names remain loadable
+    assert Config.from_yaml("user_name: phil\nport: 2\n") == Config(userName="phil", port=2)

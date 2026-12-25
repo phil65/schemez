@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 import unicodedata
 from urllib.request import urlopen
 
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr
 from pydantic_core import to_json
 
 
@@ -50,6 +50,96 @@ def drop_none_defaults(data: Any, value: Any) -> Any:
             }
         case (list() | tuple(), list() | tuple()) if len(value) == len(data):
             items = [drop_none_defaults(d, v) for d, v in zip(data, value, strict=True)]
+            return items if isinstance(data, list) else tuple(items)
+    return data
+
+
+def prepare_yaml_data(
+    data: Any,
+    value: Any,
+    *,
+    include_secrets: bool = False,
+    drop_none_default_fields: bool = False,
+) -> Any:
+    """Prepare a `model_dump(by_alias=False)` payload for YAML serialization.
+
+    - Writes each model field under its validation input name (so `from_yaml` can reload it
+      and `model_json_schema()` comments match).
+    - Drops `Secret` / `SecretStr` / `SecretBytes` values unless `include_secrets=True`
+      (in which case they are unwrapped to plain values, never `!!python/object` tags).
+    - Optionally drops fields whose value is `None` when their default is also `None`.
+    """
+    from schemez.functionschema.helpers import _input_name
+
+    if isinstance(value, Secret | SecretStr | SecretBytes):
+        return value.get_secret_value() if include_secrets else None
+
+    match value, data:
+        case RootModel(), _:
+            return prepare_yaml_data(
+                data,
+                value.root,
+                include_secrets=include_secrets,
+                drop_none_default_fields=drop_none_default_fields,
+            )
+        case BaseModel(), dict():
+            model_cls = type(value)
+            model_fields = model_cls.model_fields
+            result: dict[str, Any] = {}
+            for key, item in data.items():
+                if key in model_fields:
+                    field = model_fields[key]
+                    raw_val = getattr(value, key)
+                    if isinstance(raw_val, Secret | SecretStr | SecretBytes):
+                        if include_secrets:
+                            out_key = _input_name(model_cls, key, field)
+                            result[out_key] = raw_val.get_secret_value()
+                        continue
+                    if drop_none_default_fields and item is None and field.default is None:
+                        continue
+                    out_key = _input_name(model_cls, key, field)
+                    result[out_key] = prepare_yaml_data(
+                        item,
+                        raw_val,
+                        include_secrets=include_secrets,
+                        drop_none_default_fields=drop_none_default_fields,
+                    )
+                elif isinstance(item, Secret | SecretStr | SecretBytes):
+                    if include_secrets:
+                        result[key] = item.get_secret_value()
+                else:
+                    result[key] = item
+            return result
+        case dict(), dict():
+            out_dict: dict[Any, Any] = {}
+            for k, v in data.items():
+                raw = value.get(k, v)
+                if isinstance(raw, Secret | SecretStr | SecretBytes):
+                    if include_secrets:
+                        out_dict[k] = raw.get_secret_value()
+                    continue
+                out_dict[k] = prepare_yaml_data(
+                    v,
+                    raw,
+                    include_secrets=include_secrets,
+                    drop_none_default_fields=drop_none_default_fields,
+                )
+            return out_dict
+        case (list() | tuple(), list() | tuple()) if len(value) == len(data):
+            items = []
+            for d, raw in zip(data, value, strict=True):
+                if isinstance(raw, Secret | SecretStr | SecretBytes):
+                    if include_secrets:
+                        items.append(raw.get_secret_value())
+                    continue
+                items.append(
+                    prepare_yaml_data(
+                        d,
+                        raw,
+                        include_secrets=include_secrets,
+                        drop_none_default_fields=drop_none_default_fields,
+                    )
+                )
             return items if isinstance(data, list) else tuple(items)
     return data
 
@@ -220,29 +310,30 @@ def import_class(path: str) -> type:
         return obj
 
 
+def _deep_merge(base: Any, overlay: Any) -> Any:
+    """Recursively merge dicts and deduplicate-append lists."""
+    match (base, overlay):
+        case (list(), list()):
+            return [*base, *(item for item in overlay if item not in base)]
+        case (dict(), dict()):
+            result = dict(base)
+            for key, value in overlay.items():
+                result[key] = _deep_merge(result[key], value) if key in result else value
+            return result
+        case _:
+            return overlay
+
+
 def merge_models[T: BaseModel](base: T, overlay: T) -> T:
     """Deep merge two Pydantic models."""
     if not isinstance(overlay, type(base)):
         msg = f"Cannot merge different types: {type(base)} and {type(overlay)}"
         raise TypeError(msg)
 
-    merged_data = base.model_dump()
-    overlay_data = overlay.model_dump(exclude_none=True)
-    for field_name, field_value in overlay_data.items():
-        base_value = merged_data.get(field_name)
-
-        match (base_value, field_value):
-            case (list(), list()):
-                merged_data[field_name] = [
-                    *base_value,
-                    *(item for item in field_value if item not in base_value),
-                ]
-            case (dict(), dict()):
-                merged_data[field_name] = base_value | field_value
-            case _:
-                merged_data[field_name] = field_value
-
-    return base.__class__.model_validate(merged_data)
+    merged_data = base.model_dump(by_alias=False)
+    overlay_data = overlay.model_dump(exclude_none=True, exclude_unset=True, by_alias=False)
+    merged = _deep_merge(merged_data, overlay_data)
+    return base.__class__.model_validate(merged, by_name=True)
 
 
 _SAFE_TYPES: dict[str, Any] = {
@@ -461,19 +552,38 @@ def iter_submodel_types(
     """
 
     def _extract_model_types(
-        annotation: Any, *, expand_unions: bool = True
+        annotation: Any,
+        *,
+        expand_unions: bool = True,
+        seen_aliases: frozenset[Any] = frozenset(),
     ) -> Iterator[tuple[str, type[BaseModel]]]:
         """Extract BaseModel types from an annotation."""
+        while isinstance(annotation, typing.TypeAliasType):
+            if annotation in seen_aliases:
+                return
+            seen_aliases = seen_aliases | {annotation}
+            annotation = annotation.__value__
+
         origin = get_origin(annotation)
 
+        if origin is typing.Annotated:
+            args = get_args(annotation)
+            if args:
+                yield from _extract_model_types(
+                    args[0], expand_unions=expand_unions, seen_aliases=seen_aliases
+                )
+            return
+
         # Handle unions (X | Y or Union[X, Y])
-        if origin is types.UnionType or origin is type(int | str):
+        if origin in {types.UnionType, typing.Union}:
             union_args = [a for a in get_args(annotation) if a is not type(None)]
             # X | None is Optional, always expand; X | Y is a true union
             is_optional = len(union_args) == 1
             if is_optional or expand_unions:
                 for arg in union_args:
-                    yield from _extract_model_types(arg, expand_unions=expand_unions)
+                    yield from _extract_model_types(
+                        arg, expand_unions=expand_unions, seen_aliases=seen_aliases
+                    )
             return
 
         # Handle list[X]
@@ -481,7 +591,7 @@ def iter_submodel_types(
             list_args = get_args(annotation)
             if list_args:
                 for suffix, model_type in _extract_model_types(
-                    list_args[0], expand_unions=expand_unions
+                    list_args[0], expand_unions=expand_unions, seen_aliases=seen_aliases
                 ):
                     yield f"[]{suffix}", model_type
             return
@@ -491,7 +601,7 @@ def iter_submodel_types(
             dict_args = get_args(annotation)
             if len(dict_args) >= 2:  # noqa: PLR2004
                 for suffix, model_type in _extract_model_types(
-                    dict_args[1], expand_unions=expand_unions
+                    dict_args[1], expand_unions=expand_unions, seen_aliases=seen_aliases
                 ):
                     yield f"{{}}{suffix}", model_type
             return

@@ -8,10 +8,10 @@ import upath
 
 from schemez.generators import SchemaDataGenerator
 from schemez.helpers import (
-    drop_none_defaults,
     iter_submodel_types as _iter_submodel_types,
     iter_submodels as _iter_submodels,
     model_to_python_code,
+    prepare_yaml_data,
 )
 
 
@@ -253,7 +253,7 @@ class Schema(BaseModel):
             include_base_path="." if config_tags else None,  # yamling 2.2 needs one
             resolve_inherit=inherit_path or False,
         )
-        return cls.model_validate(data)
+        return cls.model_validate(data, by_name=True)
 
     @classmethod
     def for_function(cls, func: Callable[..., Any], *, name: str | None = None) -> type[Schema]:
@@ -335,12 +335,13 @@ class Schema(BaseModel):
         comments: bool = False,
         sort_keys: bool = True,
         mode: Literal["json", "python"] = "python",
+        include_secrets: bool = False,
     ) -> str:
         """Dump configuration to YAML string, in a form that `from_yaml` reads back.
 
         Types YAML doesn't have are written as plain ones: enums as their value, tuples as
-        lists, paths, UUIDs and the like as text (secrets in plain text, unless `mode` is
-        "json").
+        lists, paths, UUIDs and the like as text. Secrets are left out unless
+        `include_secrets` is set.
 
         Args:
             exclude_none: Exclude fields with None values
@@ -352,6 +353,7 @@ class Schema(BaseModel):
             comments: Include descriptions as comments in the YAML output
             sort_keys: Sort keys in the YAML output
             mode: Output mode, either "json" or "python"
+            include_secrets: Write SecretStr/SecretBytes as plain values instead of omitting them
 
         Returns:
             YAML string representation of the model
@@ -360,12 +362,14 @@ class Schema(BaseModel):
 
         from schemez.commented_yaml import process_yaml_lines, to_yaml_data
 
-        data = self.model_dump(
+        raw_data = self.model_dump(
             exclude_none=exclude_none,
             exclude_defaults=exclude_defaults,
             exclude_unset=exclude_unset,
+            by_alias=False,
             mode=mode,
         )
+        data = prepare_yaml_data(raw_data, self, include_secrets=include_secrets)
         base_yaml = yamling.dump_yaml(
             to_yaml_data(data),
             sort_keys=sort_keys,
@@ -382,14 +386,22 @@ class Schema(BaseModel):
 
         return "\n".join(commented_lines)
 
-    def save(self, path: JoinablePathLike, overwrite: bool = False) -> None:
+    def save(
+        self,
+        path: JoinablePathLike,
+        overwrite: bool = False,
+        *,
+        include_secrets: bool = False,
+    ) -> None:
         """Save configuration to a YAML file.
 
         A field that is None is written, unless None is its default.
+        Secret fields are omitted unless `include_secrets=True`.
 
         Args:
             path: Path to save the configuration to
             overwrite: Whether to overwrite an existing file
+            include_secrets: Write SecretStr/SecretBytes as plain values instead of omitting them
 
         Raises:
             OSError: If file cannot be written
@@ -399,8 +411,15 @@ class Schema(BaseModel):
 
         from schemez.commented_yaml import to_yaml_data
 
-        data = to_yaml_data(drop_none_defaults(self.model_dump(), self))
-        yaml_str = yamling.dump_yaml(data, default_flow_style=None, allow_unicode=True)
+        data = prepare_yaml_data(
+            self.model_dump(by_alias=False),
+            self,
+            include_secrets=include_secrets,
+            drop_none_default_fields=True,
+        )
+        yaml_str = yamling.dump_yaml(
+            to_yaml_data(data), default_flow_style=None, allow_unicode=True
+        )
         try:
             file_path = upath.UPath(path)
             if file_path.exists() and not overwrite:

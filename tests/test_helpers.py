@@ -2,14 +2,16 @@
 
 import json
 import os.path
-from typing import Any, get_args
+from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 import pytest
 
+from schemez import MimeType, ModelIdentifier, Schema
 from schemez.helpers import (
     import_callable,
     import_class,
+    iter_submodel_types,
     merge_models,
     resolve_type_string,
 )
@@ -138,3 +140,110 @@ def test_resolve_type_string_supports_every_field_type() -> None:
 def test_resolve_type_string_safe_mode_evaluates_nothing(text: str) -> None:
     with pytest.raises(ValueError, match="safe mode"):
         resolve_type_string(text)
+
+
+def test_merge_models_recursive_dicts_nested_models_and_aliases() -> None:
+    class Db(BaseModel):
+        host: str = "localhost"
+        port: int = 1
+
+    class Cfg(Schema):
+        db: Db = Field(default_factory=Db)
+        dbs: dict[str, Db] = Field(default_factory=dict)
+        opts: dict[str, dict[str, int]] = Field(default_factory=dict)
+
+    base = Cfg(opts={"x": {"a": 1, "b": 2}}, dbs={"m": Db(host="prod")})
+    assert base.merge(Cfg(opts={"x": {"b": 3}})).opts == {"x": {"a": 1, "b": 3}}
+    assert base.merge(Cfg(dbs={"m": Db(port=9)})).dbs == {"m": Db(host="prod", port=9)}
+
+    class Inner(BaseModel):
+        x: int | None = None
+        y: int | None = None
+
+    class Mid(BaseModel):
+        inner: Inner = Inner()
+
+    class Top(Schema):
+        mid: Mid = Mid()
+
+    a, b = Top(mid=Mid(inner=Inner(x=1))), Top(mid=Mid(inner=Inner(y=2)))
+    assert a.merge(b) == Top(mid=Mid(inner=Inner(x=1, y=2)))
+
+    class Aliased(Schema):
+        user_name: str = Field(default="nobody", alias="userName")
+        port: int = 1
+
+    merged = Aliased(userName="phil").merge(Aliased(port=3))
+    assert merged == Aliased(userName="phil", port=3)
+
+
+class _Cat(BaseModel):
+    type: Literal["cat"] = "cat"
+
+
+class _Dog(BaseModel):
+    type: Literal["dog"] = "dog"
+
+
+type _Pet = _Cat | _Dog
+
+
+def test_iter_submodel_types_unwraps_annotated_and_type_aliases() -> None:
+    tagged = Annotated[_Cat | _Dog, Field(discriminator="type")]
+
+    class Config(BaseModel):
+        plain: list[_Cat | _Dog]
+        tagged: list[tagged]  # type: ignore[valid-type]
+        by_name: dict[str, tagged]  # type: ignore[valid-type]
+        alias: _Pet
+
+    found = list(iter_submodel_types(Config))
+    assert found == [
+        ("plain[]", _Cat),
+        ("plain[]", _Dog),
+        ("tagged[]", _Cat),
+        ("tagged[]", _Dog),
+        ("by_name{}", _Cat),
+        ("by_name{}", _Dog),
+        ("alias", _Cat),
+        ("alias", _Dog),
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "openai:gpt-5",
+        "gpt-4.1",
+        "openrouter:anthropic/claude-sonnet-4",
+        "ollama:llama3.2:1b",
+        "vertex_ai:gemini-2.5-pro@001",
+    ],
+)
+def test_model_identifier_accepts_common_values(value: str) -> None:
+    assert TypeAdapter(ModelIdentifier).validate_python(value) == value
+
+
+@pytest.mark.parametrize("bad", ["", "has space", ":leading", "trailing:", "a//b", "a::b"])
+def test_model_identifier_rejects_invalid_values(bad: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(ModelIdentifier).validate_python(bad)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "text/plain",
+        "text/html; charset=utf-8",
+        "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "application/merge-patch+json",
+    ],
+)
+def test_mime_type_accepts_common_values(value: str) -> None:
+    assert TypeAdapter(MimeType).validate_python(value) == value
+
+
+@pytest.mark.parametrize("bad", ["", "text", "text/", "/plain", "text/plain extra"])
+def test_mime_type_rejects_invalid_values(bad: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(MimeType).validate_python(bad)
