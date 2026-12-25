@@ -6,12 +6,11 @@ from typing import TYPE_CHECKING, Any
 import anyenv
 import httpx2
 from upath import UPath
-import yamling
 
 from schemez.helpers import unique_name
 from schemez.jsonschema_utils import merge_schemas
 from schemez.log import get_logger
-from schemez.openapi.resolver import resolve_openapi_refs
+from schemez.openapi.resolver import is_http, parse_yaml, resolve_openapi_refs
 
 
 if TYPE_CHECKING:
@@ -31,7 +30,7 @@ def load_openapi_spec(url_or_path: JoinablePathLike, timeout: float = 30.0) -> d
     Returns:
         Fully dereferenced OpenAPI spec.
     """
-    if (path_str := str(url_or_path)).startswith(("http://", "https://")):
+    if is_http(path_str := str(url_or_path)):
         response = httpx2.get(path_str, follow_redirects=True, timeout=timeout)
         response.raise_for_status()
         content = response.text
@@ -46,7 +45,7 @@ def load_openapi_spec(url_or_path: JoinablePathLike, timeout: float = 30.0) -> d
         spec = anyenv.load_json(content)
     except anyenv.JsonLoadError:
         # Fall back to YAML
-        spec = yamling.load_yaml(content, mode="safe", verify_type=dict)
+        spec = parse_yaml(content, base_url)
 
     return resolve_openapi_refs(spec, base_url, timeout)
 

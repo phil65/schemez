@@ -1,9 +1,10 @@
 """OpenAPI reference resolver with HTTP-aware resolution."""
 
 from typing import Any, Self
-from urllib.parse import unquote, urljoin
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx2
+import yaml
 import yamling
 
 from schemez.log import get_logger
@@ -52,7 +53,8 @@ class OpenAPIResolver:
 
         Internal refs (`#/...`) resolve against the document they appear in (the spec,
         or an external document), recursively; a cyclic ref, or one whose target can't
-        be found or fetched, stays a `$ref`.
+        be found or fetched, stays a `$ref`. So does one from a remote document to
+        something else than a remote document.
 
         Args:
             spec: The OpenAPI spec dictionary.
@@ -95,6 +97,9 @@ class OpenAPIResolver:
         url_part, pointer = ref.split("#", 1) if "#" in ref else (ref, "")
         # Same document for internal refs like #/components/schemas/Foo
         abs_url = urljoin(current_url, url_part) if url_part else current_url
+        if not _may_reference(current_url, abs_url):
+            logger.warning("Reference from %s to %s is not allowed", current_url, abs_url)
+            return {"$ref": ref}
         full_ref = f"{abs_url}#{pointer}"
         if full_ref in self._resolved:
             return self._resolved[full_ref]
@@ -125,7 +130,7 @@ class OpenAPIResolver:
 
         logger.debug("Fetching external ref: %s", url)
         try:
-            if url.startswith(("http://", "https://")):
+            if is_http(url):
                 response = self.client.get(url)
                 response.raise_for_status()
                 content = response.text
@@ -133,7 +138,7 @@ class OpenAPIResolver:
                 from upath import UPath
 
                 content = UPath(url).read_text(encoding="utf-8")
-            doc = yamling.load_yaml(content, mode="safe", verify_type=dict)
+            doc = parse_yaml(content, url)
         except Exception as e:  # noqa: BLE001
             logger.warning("Failed to fetch %s: %s", url, e)
             return None
@@ -142,6 +147,43 @@ class OpenAPIResolver:
 
 
 _MISSING: Any = object()
+
+
+def is_http(url: str) -> bool:
+    return url.lower().startswith(("http://", "https://"))
+
+
+def is_local(url: str) -> bool:
+    """Whether a document is a file of this machine (a path or a file URL)."""
+    scheme = urlsplit(url).scheme
+    return scheme in {"", "file"} or len(scheme) == 1  # a drive of Windows
+
+
+def parse_yaml(text: str, url: str) -> dict[str, Any]:
+    """The content of a YAML document. Only in local ones, yamling's own tags work.
+
+    Raises:
+        yaml.YAMLError: If the text isn't valid
+        TypeError: If it has something else than a mapping
+    """
+    if is_local(url):
+        return yamling.load_yaml(text, mode="safe", verify_type=dict)
+    data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    if not isinstance(data, dict):
+        msg = f"Expected a mapping, got {type(data).__name__}"
+        raise TypeError(msg)
+    return data
+
+
+def _may_reference(document: str, target: str) -> bool:
+    """Whether a document may use another one: a remote one only those that are remote, too.
+
+    That is any over HTTP, and for a document of another file system (`s3://...`) those there.
+    """
+    if is_local(document) or is_http(target):
+        return True
+    root = f"{urlsplit(document).scheme}://"
+    return not is_http(document) and target.startswith(root) and "::" not in target
 
 
 def _navigate_pointer(doc: dict[str, Any], pointer: str) -> Any:
@@ -188,7 +230,8 @@ def resolve_openapi_refs(
 
     Args:
         spec: The OpenAPI spec dictionary.
-        base_url: Base URL for resolving relative references.
+        base_url: Base URL for resolving relative references. It also tells whether the spec
+            is a local one: only then, it can refer to local files.
         timeout: HTTP timeout for fetching external refs.
 
     Returns:
