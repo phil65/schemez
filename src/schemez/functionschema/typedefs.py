@@ -331,10 +331,14 @@ def clean_property(  # noqa: PLR0911
     elif type_str not in {"string", "number", "integer", "boolean"}:
         type_str = "string"
 
+    enum_values = prop.get("enum")
+    if enum_values is None and "const" in prop:
+        enum_values = [prop["const"]]
+
     return _create_simple_property(
         type_str=cast(Any, type_str),
         description=description or prop.get("description"),
-        enum_values=prop.get("enum"),
+        enum_values=enum_values,
         default=prop.get("default"),
         fmt=prop.get("format"),
     )

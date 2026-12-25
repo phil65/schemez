@@ -12,6 +12,8 @@ from griffe import (
     Object as GriffeObject,
 )
 
+from schemez.introspection import get_docstring
+
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -34,7 +36,7 @@ def get_docstring_info(
     Returns:
         A tuple of (main function description, parameter descriptions).
     """
-    doc = func.__doc__
+    doc = get_docstring(func)
     if doc is None:
         return "", {}
 
@@ -48,9 +50,14 @@ def get_docstring_info(
     with _disable_griffe_logging():
         sections = docstring.parse()
 
-    params = {}
-    if parameters := next((p for p in sections if p.kind == DocstringSectionKind.parameters), None):
-        params = {p.name: p.description for p in parameters.value}
+    params: dict[str, str] = {}
+    for section in sections:
+        if section.kind in {
+            DocstringSectionKind.parameters,
+            DocstringSectionKind.other_parameters,
+        }:
+            for p in section.value:
+                params[p.name] = p.description
 
     main_desc = ""
     if main := next((p for p in sections if p.kind == DocstringSectionKind.text), None):
@@ -75,7 +82,7 @@ def _infer_docstring_style(doc: str) -> DocstringStyle:
 # See https://github.com/mkdocstrings/griffe/issues/329#issuecomment-2425017804
 _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
     (
-        r"\n[ \t]*:{0}([ \t]+\w+)*:([ \t]+.+)?\n",
+        r"\n[ \t]*:{0}([ \t]+\w+)*:([ \t]+.+)?(?:\n|$)",
         [
             "param",
             "parameter",

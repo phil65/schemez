@@ -3,13 +3,19 @@ import dataclasses
 import importlib
 import inspect
 import types
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import pydantic
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from schemez.functionschema import FunctionSchema, create_schema, resolve_type_annotation
-from schemez.functionschema.typedefs import ToolParameters
+from schemez.functionschema.helpers import _input_name
 from schemez.introspection import get_resolved_hints, get_signature
+
+
+if TYPE_CHECKING:
+    from schemez.functionschema.typedefs import ToolParameters
 
 
 def create_schemas_from_callables(
@@ -89,66 +95,102 @@ def create_constructor_schema(cls: type) -> FunctionSchema:
     Returns:
         OpenAI function schema for class constructor
     """
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    defs: dict[str, Any] = {}
+
     if isinstance(cls, type) and issubclass(cls, pydantic.BaseModel):
-        properties = {}
-        required = []
         for name, field in cls.model_fields.items():
-            param_type = field.annotation
-            properties[name] = resolve_type_annotation(
-                param_type,
+            param_type: Any = field.annotation
+            is_req = field.is_required()
+            default = inspect.Parameter.empty if is_req else field.default
+            if default is PydanticUndefined:
+                default = inspect.Parameter.empty
+            input_name = _input_name(cls, name, field)
+            properties[input_name] = resolve_type_annotation(
+                Annotated[param_type, field],
                 description=field.description,
-                default=field.default,
+                default=default,
+                defs=defs,
             )
-            if field.is_required():
-                required.append(name)
+            if is_req:
+                required.append(input_name)
 
     # Handle dataclasses
     elif dataclasses.is_dataclass(cls):
-        properties = {}
-        required = []
         dc_fields = dataclasses.fields(cls)
-        hints = get_resolved_hints(cls, include_extras=False)
+        hints = get_resolved_hints(cls, include_extras=True)
 
         for dc_field in dc_fields:
-            param_type = hints[dc_field.name]
-            properties[dc_field.name] = resolve_type_annotation(
-                param_type, default=dc_field.default
-            )
-            if (
-                dc_field.default is dataclasses.MISSING
-                and dc_field.default_factory is dataclasses.MISSING
-            ):
-                required.append(dc_field.name)
+            if not dc_field.init:
+                continue
+            param_type = hints.get(dc_field.name, dc_field.type)
+            if isinstance(dc_field.default, FieldInfo):
+                info = dc_field.default
+                is_req = info.is_required()
+                has_val = info.default is not PydanticUndefined
+                default = info.default if has_val else inspect.Parameter.empty
+                properties[dc_field.name] = resolve_type_annotation(
+                    Annotated[param_type, info],
+                    description=info.description,
+                    default=default,
+                    defs=defs,
+                )
+                if is_req:
+                    required.append(dc_field.name)
+            else:
+                has_default = dc_field.default is not dataclasses.MISSING
+                default = dc_field.default if has_default else inspect.Parameter.empty
+                properties[dc_field.name] = resolve_type_annotation(
+                    param_type,
+                    default=default,
+                    defs=defs,
+                )
+                if not has_default and dc_field.default_factory is dataclasses.MISSING:
+                    required.append(dc_field.name)
 
     # Handle regular classes
     else:
         sig = get_signature(cls.__init__)
-        hints = get_resolved_hints(cls.__init__, include_extras=False)
-        properties = {}
-        required = []
+        hints = get_resolved_hints(cls.__init__, include_extras=True)
 
         for name, param in sig.parameters.items():
             if name == "self":
                 continue
+            if param.kind in {
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            }:
+                continue
 
             param_type = hints.get(name, Any)
+            default = param.default
+            is_req = default is param.empty
+            if isinstance(default, FieldInfo):
+                param_type = Annotated[param_type, default]
+                is_req = default.is_required()
+                has_val = default.default is not PydanticUndefined
+                default = default.default if has_val else inspect.Parameter.empty
             properties[name] = resolve_type_annotation(
                 param_type,
-                default=param.default,
+                default=default,
+                defs=defs,
             )
 
-            if param.default is param.empty:
+            if is_req:
                 required.append(name)
 
     name = f"create_{cls.__name__}"
     description = inspect.getdoc(cls) or f"Create {cls.__name__} instance"
 
     # Create parameters with required list included
-    params = ToolParameters({
+    params: ToolParameters = {
         "type": "object",
         "properties": properties,
         "required": required,
-    })
+    }
+    if defs:
+        params["$defs"] = defs
 
     return FunctionSchema(name=name, description=description, parameters=params, required=required)
 

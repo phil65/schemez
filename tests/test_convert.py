@@ -1,6 +1,7 @@
 """Models from functions and constructors (``schemez.convert``)."""
 
 from dataclasses import dataclass, field
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import pydantic.dataclasses
@@ -117,3 +118,17 @@ def test_fields_go_by_name_as_in_the_original() -> None:
             assert model.model_validate(data).model_dump() == {"user_id": 1}
         with pytest.raises(ValidationError, match="extra"):
             model.model_validate({"user_id": 1, "other": 2})
+
+
+def test_for_function_keeps_field_defaults_and_annotated_descriptions() -> None:
+    def search(
+        query: Annotated[str, Field(description="The query")],
+        limit: int = Field(10, le=50),
+    ) -> None: ...
+
+    model = Schema.for_function(search)
+    instance = model(query="x")
+    assert instance.model_dump() == {"query": "x", "limit": 10}
+    assert model.model_fields["query"].description == "The query"
+    with pytest.raises(ValidationError):
+        model(query="x", limit=100)

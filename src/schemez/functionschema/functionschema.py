@@ -16,6 +16,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import PydanticUndefined
 
 from schemez import log
+from schemez.docstrings import get_docstring_info
 from schemez.functionschema.helpers import (
     determine_function_type,
     pydantic_model_to_signature,
@@ -29,8 +30,8 @@ from schemez.functionschema.typedefs import (
     ToolParameters,
     clean_properties,
 )
-from schemez.helpers import get_object_name, jsonschema_to_code, to_class_name
-from schemez.introspection import get_resolved_hints, get_signature
+from schemez.helpers import get_object_name, jsonschema_to_code, to_class_name, unique_name
+from schemez.introspection import get_docstring, get_resolved_hints, get_signature
 
 
 if typing.TYPE_CHECKING:
@@ -52,10 +53,12 @@ TYPE_MAP = {
 SchemaType = Literal["jsonschema", "openai", "simple"]
 
 
-def _schema_to_python_type(details: dict[str, Any]) -> Any:
-    """Python type of a property schema (`enum`, `anyOf`, `type`; `Any` otherwise)."""
+def _schema_to_python_type(details: dict[str, Any]) -> Any:  # noqa: PLR0911
+    """Python type of a property schema (`enum`, `const`, `anyOf`, `type`; `Any` otherwise)."""
     if "enum" in details:
         return Literal[tuple(details["enum"])]
+    if "const" in details:
+        return Literal[details["const"]]
     if "anyOf" in details or "oneOf" in details:
         subschemas = details.get("anyOf", details.get("oneOf", []))
         members = [_schema_to_python_type(sub) for sub in subschemas]
@@ -299,6 +302,15 @@ def create_schema(
     )
 
 
+def _first_paragraph(text: str) -> str | None:
+    """Return the first paragraph of a docstring summary with wrapped lines joined."""
+    if not text or not text.strip():
+        return None
+    first = text.strip().split("\n\n", 1)[0]
+    joined = " ".join(line.strip() for line in first.splitlines() if line.strip())
+    return joined or None
+
+
 def _schema_proxy(
     func: Callable[..., Any],
     signature: inspect.Signature,
@@ -317,7 +329,7 @@ def _schema_proxy(
     proxy.__name__ = get_object_name(func, "unknown")
     proxy.__qualname__ = getattr(func, "__qualname__", proxy.__name__)
     proxy.__module__ = getattr(func, "__module__", None) or __name__
-    proxy.__doc__ = func.__doc__
+    proxy.__doc__ = get_docstring(func)
     proxy.__signature__ = signature  # ty: ignore[missing-attribute]
     proxy.__annotations__ = hints
     return proxy
@@ -341,7 +353,6 @@ def _create_schema_pydantic(
     use_openai_format: bool,
 ) -> FunctionSchema:
     """Create schema using Pydantic's internal schema generation."""
-    import docstring_parser
     from pydantic._internal import _decorators, _generate_schema, _typing_extra
     from pydantic._internal._config import ConfigWrapper
     from pydantic_core import core_schema
@@ -365,10 +376,12 @@ def _create_schema_pydantic(
         sig = inspect.signature(lambda: None)
 
     evaluable = _annotations_evaluate(func)
-    if evaluable:
+    is_plain_callable = inspect.isfunction(func) or inspect.ismethod(func)
+    if evaluable and is_plain_callable:
         type_hints = _typing_extra.get_function_type_hints(func)
-    else:  # names only imported under TYPE_CHECKING: resolve what we can, rest is Any
+    else:  # TYPE_CHECKING-only names, partials, BoundFunction or callable objects
         type_hints = get_resolved_hints(func, include_extras=True)
+    main_desc, param_docs = get_docstring_info(func, sig)
     try:
         from pydantic_ai._function_schema import function_schema
 
@@ -386,13 +399,52 @@ def _create_schema_pydantic(
                 for exclude_type in exclude_types
             )
         ]
-        if not evaluable or len(filtered_params) != len(sig.parameters):
+        # Avoid pydantic-ai's single_arg_name unwrapping (which flattens a single model
+        # parameter into top-level fields and raises on RootModel of non-objects).
+        non_var_params = [
+            p
+            for p in filtered_params
+            if p.kind not in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+        ]
+        sentinel: str | None = None
+        if len(non_var_params) == 1:
+            sentinel = unique_name("_schemez_sentinel", [p.name for p in filtered_params])
+            filtered_params = [
+                *filtered_params,
+                inspect.Parameter(
+                    sentinel,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    default=None,
+                    annotation=None,
+                ),
+            ]
+        if (
+            not evaluable
+            or not is_plain_callable
+            or sentinel is not None
+            or len(filtered_params) != len(sig.parameters)
+        ):
             # pydantic-ai reads signature and hints itself: hand it a stand-in
+            proxy_hints = {
+                p.name: type_hints.get(p.name, p.annotation)
+                for p in filtered_params
+                if p.name in type_hints or p.annotation is not sig.empty
+            }
+            if sentinel is not None:
+                proxy_hints[sentinel] = None
+            if "return" in type_hints:
+                proxy_hints["return"] = type_hints["return"]
             new_sig = sig.replace(parameters=filtered_params)
-            schema_func = _schema_proxy(func, new_sig, type_hints)
+            schema_func = _schema_proxy(func, new_sig, proxy_hints)
         pydantic_ai_schema = function_schema(schema_func, schema_generator_cls)
         # Convert to our format - now we can use the rich JSON schema directly
-        json_schema = pydantic_ai_schema.json_schema
+        json_schema = dict(pydantic_ai_schema.json_schema)
+        props = dict(json_schema.get("properties", {}))
+        if sentinel is not None:
+            props.pop(sentinel, None)
+        for param_name, prop in props.items():
+            if isinstance(prop, dict) and "description" not in prop and param_name in param_docs:
+                props[param_name] = {**prop, "description": param_docs[param_name]}
         # Create ToolParameters directly from the rich JSON schema
         # Copy extra fields like $defs alongside the standard ones
         extra = {
@@ -400,19 +452,17 @@ def _create_schema_pydantic(
         }
         params: dict[str, Any] = {
             "type": "object",
-            "properties": json_schema.get("properties", {}),
+            "properties": props,
             **extra,
         }
-        if "required" in json_schema:
-            params["required"] = json_schema["required"]
+        required_fields = [r for r in json_schema.get("required", []) if r != sentinel]
+        if required_fields:
+            params["required"] = required_fields
         parameters = cast(ToolParameters, params)
-        required_fields = json_schema.get("required", [])
 
     except ImportError:
         # Fallback to original approach if pydantic-ai not available
-
-        docstring = docstring_parser.parse(func.__doc__ or "")
-        param_descriptions = {p.arg_name: p.description for p in docstring.params if p.description}
+        param_descriptions = param_docs
 
         fields: dict[str, core_schema.TypedDictField] = {}
         fallback_required_fields: list[str] = []
@@ -444,7 +494,7 @@ def _create_schema_pydantic(
             else:
                 field_info = FieldInfo.from_annotated_attribute(annotation, param.default)
 
-            if name in param_descriptions:  # Add description from docstring if available
+            if name in param_descriptions and field_info.description is None:
                 field_info.description = param_descriptions[name]
             fields[name] = gen_schema._generate_td_field_schema(
                 name,
@@ -490,11 +540,9 @@ def _create_schema_pydantic(
         returns = resolve_type_annotation(return_hint, is_parameter=False)
         returns_dct = dict(returns)
 
-    docstring = docstring_parser.parse(func.__doc__ or "")
-
     return FunctionSchema(
         name=name_override or get_object_name(func, "unknown") or "unknown",
-        description=description_override or docstring.short_description,
+        description=description_override or _first_paragraph(main_desc),
         parameters=parameters,
         required=required_fields,
         returns=returns_dct,
@@ -508,11 +556,9 @@ def _create_schema_simple(
     exclude_types: list[type],
 ) -> FunctionSchema:
     """Original schema creation implementation."""
-    import docstring_parser
-
     # Parse function signature and docstring
     sig = get_signature(func)
-    docstring = docstring_parser.parse(func.__doc__ or "")
+    main_desc, param_docs = get_docstring_info(func, sig)
 
     # Annotated metadata (Field descriptions, constraints) is kept;
     # unresolvable hints stay strings (schema `{}`)
@@ -544,10 +590,7 @@ def _create_schema_simple(
         if any(types_match(param_type, exclude_type) for exclude_type in exclude_types):
             continue
 
-        param_doc = next(
-            (p.description for p in docstring.params if p.arg_name == name),
-            None,
-        )
+        param_doc = param_docs.get(name)
 
         default = param.default
         is_required = default is inspect.Parameter.empty
@@ -588,7 +631,7 @@ def _create_schema_simple(
 
     return FunctionSchema(
         name=name_override or get_object_name(func, "unknown") or "unknown",
-        description=description_override or docstring.short_description,
+        description=description_override or _first_paragraph(main_desc),
         parameters=parameters,
         required=required,
         returns=returns_dct,

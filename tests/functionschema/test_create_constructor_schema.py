@@ -100,3 +100,33 @@ def test_pydantic_model_constructor_schema() -> None:
     assert props["status"]["enum"] == ["pending", "completed", "cancelled"]  # type: ignore
     assert props["status"]["default"] == "pending"  # type: ignore
     assert props["notes"]["type"] == "string"
+
+
+def test_constructor_schema_skips_varargs_init_false_uses_aliases_and_root_defs() -> None:
+    class Plain:
+        def __init__(self, a: int, *args: object, **kwargs: object) -> None:
+            self.a = a
+
+    @dataclasses.dataclass
+    class Node:
+        name: str
+        size: int = dataclasses.field(init=False)
+        children: list[Node] = dataclasses.field(default_factory=list)
+
+    class User(pydantic.BaseModel):
+        user_name: str = pydantic.Field(alias="userName")
+
+    plain = create_constructor_schema(Plain)
+    assert list(plain.parameters["properties"]) == ["a"]
+    assert plain.required == ["a"]
+
+    node = create_constructor_schema(Node)
+    assert list(node.parameters["properties"]) == ["name", "children"]
+    assert node.required == ["name"]
+    assert "$defs" in node.parameters
+    assert "$defs" not in node.parameters["properties"]["children"]
+    assert "size" not in node.parameters["$defs"]["Node"]["properties"]
+
+    user = create_constructor_schema(User)
+    assert list(user.parameters["properties"]) == ["userName"]
+    assert user.required == ["userName"]
