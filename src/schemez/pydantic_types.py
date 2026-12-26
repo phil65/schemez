@@ -13,7 +13,7 @@ ModelIdentifier = Annotated[
     str,
     Field(
         json_schema_extra={"field_type": "model_identifier"},
-        pattern=r"^[a-zA-Z0-9\-]+(/[a-zA-Z0-9\-]+)*(:[\w\-\.]+)?$",
+        pattern=r"^[\w.@\-]+([/:][\w.@\-]+)*$",
         examples=["openai:gpt-o1-mini", "anthropic/claude-3-opus"],
         description="Identifier for an AI model, optionally including provider.",
     ),
@@ -37,7 +37,7 @@ MimeType = Annotated[
     str,
     Field(
         json_schema_extra={"field_type": "mime_type"},
-        pattern=r"^[a-z]+/[a-z0-9\-+.]+$",
+        pattern=r"^[\w.+\-]+/[\w.+\-]+(\s*;.*)?$",
         examples=["text/plain", "application/pdf", "image/jpeg", "application/json"],
         description="Standard MIME type identifying file formats and content types",
     ),
