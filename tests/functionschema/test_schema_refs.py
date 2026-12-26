@@ -4,10 +4,10 @@ from enum import Enum
 import json
 from typing import Any
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, create_model
 import pytest
 
-from schemez import FunctionSchema
+from schemez import FunctionSchema, create_schema
 
 
 class Color(Enum):
@@ -100,6 +100,40 @@ def test_different_recursive_definitions_with_the_same_name() -> None:
         for name, prop in cleaned["properties"].items()
     }
     assert keys == {"a": ["x"], "b": ["y"]}
+
+
+def test_reused_recursive_models_are_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A completed recursive model is referenced instead of expanded on each path."""
+    from schemez.functionschema import helpers
+
+    names = [f"Model{i}" for i in range(7)]
+    models = {
+        name: create_model(
+            name,
+            **{f"to_{other}": (f"{other} | None", None) for other in names},
+        )
+        for name in names
+    }
+    for model in models.values():
+        model.model_rebuild(_types_namespace=models)
+
+    expansions: dict[type[BaseModel], int] = {}
+    original = helpers._object_schema
+
+    def count_expansions(typ: Any, ctx: Any, is_parameter: bool) -> dict[str, Any]:
+        expansions[typ] = expansions.get(typ, 0) + 1
+        return original(typ, ctx, is_parameter)
+
+    monkeypatch.setattr(helpers, "_object_schema", count_expansions)
+
+    def tool(value: Any) -> None: ...
+
+    tool.__annotations__["value"] = models["Model0"]
+
+    schema = create_schema(tool)
+
+    assert set(schema.parameters["$defs"]) == set(names)
+    assert max(expansions.values()) == 1
 
 
 def test_reference_keeps_the_description_next_to_it() -> None:
