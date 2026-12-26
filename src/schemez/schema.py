@@ -223,11 +223,36 @@ class Schema(BaseModel):
         )
 
     @classmethod
-    def from_yaml(cls, content: str, inherit_path: JoinablePathLike | None = None) -> Self:
-        """Create from YAML string."""
+    def from_yaml(
+        cls,
+        content: str,
+        inherit_path: JoinablePathLike | None = None,
+        *,
+        config_tags: bool = False,
+    ) -> Self:
+        """Create from YAML string.
+
+        Only plain YAML types are loaded: `!!python/...` tags are an error.
+
+        Args:
+            content: The YAML text
+            inherit_path: Base path for files named by an `INHERIT` key. They can be anywhere,
+                          so only pass it for text of your own
+            config_tags: Also load environment variables (`!ENV NAME`) and files (`!include`,
+                         relative to the working directory; since yamling 2.2 only below it).
+                         Only use this for text of your own; without it, the tags are an error
+        """
         import yamling
 
-        data = yamling.load_yaml(content, resolve_inherit=inherit_path or False)
+        from schemez.plain_yaml import PlainLoader
+
+        mode: Any = "safe" if config_tags else PlainLoader
+        data = yamling.load_yaml(
+            content,
+            mode=mode,
+            include_base_path="." if config_tags else None,  # yamling 2.2 needs one
+            resolve_inherit=inherit_path or False,
+        )
         return cls.model_validate(data)
 
     @classmethod
@@ -311,7 +336,11 @@ class Schema(BaseModel):
         sort_keys: bool = True,
         mode: Literal["json", "python"] = "python",
     ) -> str:
-        """Dump configuration to YAML string.
+        """Dump configuration to YAML string, in a form that `from_yaml` reads back.
+
+        Types YAML doesn't have are written as plain ones: enums as their value, tuples as
+        lists, paths, UUIDs and the like as text (secrets in plain text, unless `mode` is
+        "json").
 
         Args:
             exclude_none: Exclude fields with None values
@@ -329,7 +358,7 @@ class Schema(BaseModel):
         """
         import yamling
 
-        from schemez.commented_yaml import process_yaml_lines
+        from schemez.commented_yaml import process_yaml_lines, to_yaml_data
 
         data = self.model_dump(
             exclude_none=exclude_none,
@@ -338,7 +367,7 @@ class Schema(BaseModel):
             mode=mode,
         )
         base_yaml = yamling.dump_yaml(
-            data,
+            to_yaml_data(data),
             sort_keys=sort_keys,
             indent=indent,
             default_flow_style=default_flow_style,
@@ -368,7 +397,9 @@ class Schema(BaseModel):
         """
         import yamling
 
-        data = drop_none_defaults(self.model_dump(), self)
+        from schemez.commented_yaml import to_yaml_data
+
+        data = to_yaml_data(drop_none_defaults(self.model_dump(), self))
         yaml_str = yamling.dump_yaml(data, default_flow_style=None, allow_unicode=True)
         try:
             file_path = upath.UPath(path)

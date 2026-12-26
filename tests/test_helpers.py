@@ -2,7 +2,7 @@
 
 import json
 import os.path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel
 import pytest
@@ -62,7 +62,20 @@ def test_merge_models_rejects_other_types() -> None:
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("int", int), ("list[str]", list[str]), ("dict[str, Any]", dict[str, Any])],
+    [
+        ("int", int),
+        ("Any", Any),
+        ("list", list),
+        ("list[str]", list[str]),
+        ("dict[str, Any]", dict[str, Any]),
+        ("tuple[str, ...]", tuple[str, ...]),
+        ("tuple[int, str]", tuple[int, str]),
+        ("tuple[()]", tuple[()]),
+        ("list[dict[str, set[int]]]", list[dict[str, set[int]]]),
+        ("str | None", str | None),
+        ("None | int | list[str | None]", None | int | list[str | None]),
+        (" (int) ", int),
+    ],
 )
 def test_resolve_type_string_safe(text: str, expected: Any) -> None:
     assert resolve_type_string(text) == expected
@@ -74,3 +87,54 @@ def test_resolve_type_string_safe_mode_blocks_other_names() -> None:
     with pytest.raises(ValueError, match="safe mode"):
         resolve_type_string("__import__('os')")
     assert resolve_type_string("Optional[int]", safe=False) == int | None
+
+
+def test_resolve_type_string_supports_every_field_type() -> None:
+    from schemez.schemadef.schemadef import FieldType
+
+    for text in get_args(FieldType):
+        if text != "enum":  # built from its values, not from the name
+            context = {"Any": Any}
+            assert resolve_type_string(text) == eval(text, context)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "int, str",
+        "int if True else str",
+        "[int][0]",
+        "[c for c in [int]][0]",
+        "().__class__",
+        "str.__class__",
+        "str.mro()",
+        "(lambda: int)()",
+        "(x := int)",
+        "{'a': int}['a']",
+        "f'{int}'",
+        "list['int']",
+        "list[1]",
+        "list[int:str]",
+        "list[*(int,)]",
+        "dict[str, ...]",
+        "tuple[..., int]",
+        (
+            "[c for c in ().__class__.__base__.__subclasses__()][0]"
+            ".__init__.__globals__['mkdir']('marker') or str"
+        ),
+        "list[str.__init_subclass__()]",
+        "int & str",
+        "~int",
+        "int or str",
+        "await int",
+        "int[str]",
+        "...",
+        "(" * 5000 + "int" + ")" * 5000,
+        "|".join(["int"] * 100_000),
+    ],
+    ids=lambda x: x[:20],
+)
+def test_resolve_type_string_safe_mode_evaluates_nothing(text: str) -> None:
+    with pytest.raises(ValueError, match="safe mode"):
+        resolve_type_string(text)

@@ -3,6 +3,7 @@
 from datetime import date, datetime
 import inspect
 import keyword
+import re
 from typing import TYPE_CHECKING, Any, Literal, Union
 from urllib.parse import quote
 from uuid import UUID
@@ -33,6 +34,9 @@ FORMAT_MAP: dict[str, type] = {
     "binary": bytes,
     "password": str,
 }
+
+_DOT_SEGMENT = re.compile(r"(?<![^/])\.\.?(?![^/])")
+"""A `.` or `..` as whole segment of a path, which HTTP clients and servers resolve."""
 
 _EXTRA_REQUEST_ARGS = ("headers", "cookies")
 
@@ -370,6 +374,8 @@ class OpenAPICallableFactory:
                                 raw_val, bytes_mode="base64"
                             )
 
+            # `quote` leaves dots as they are: a `..` would lead to another path
+            path = _DOT_SEGMENT.sub(lambda match: match[0].replace(".", "%2E"), path)
             extra_args: dict[str, Any] = {}
             for arg, values in extras.items():
                 if not values:

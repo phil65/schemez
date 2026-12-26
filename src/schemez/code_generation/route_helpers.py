@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, get_args, get_origin
 from pydantic import BaseModel, ValidationError
 
 from schemez.functionschema.helpers import determine_function_type
-from schemez.helpers import get_object_name
+from schemez.helpers import get_object_name, str_literal, to_identifier
 from schemez.introspection import get_signature
 
 
@@ -109,8 +109,8 @@ def generate_func_code(model_fields: dict[str, FieldInfo]) -> str:
         # The model calls a parameter `schema` `schema_`, with the real name as alias.
         name = field_info.alias or field_name
         if not name.isidentifier() or keyword.iskeyword(name):
-            name = field_name
-        kwargs.append(f'"{field_name}": {name}')
+            name = to_identifier(field_name)
+        kwargs.append(f"{str_literal(field_name)}: {name}")
         # Only builtins resolve in the handler's namespace (enums, models: Any)
         annotation = _unwrap_optional(field_info.annotation)
         if _is_list_annotation(annotation):

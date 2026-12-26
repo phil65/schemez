@@ -4,11 +4,20 @@ import contextlib
 from dataclasses import dataclass
 import time
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import quote
 
 from schemez import log
 from schemez.code_generation.namespace_callable import NamespaceCallable
 from schemez.code_generation.tool_code_generator import ToolCodeGenerator
-from schemez.helpers import jsonschema_to_code, strip_module_header, to_class_name, unique_name
+from schemez.helpers import (
+    RESERVED_NAMES,
+    docstring_literal,
+    jsonschema_to_code,
+    str_literal,
+    strip_module_header,
+    to_class_name,
+    unique_name,
+)
 
 
 if TYPE_CHECKING:
@@ -97,6 +106,13 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 '''
+
+
+def _function_doc(description: str, returns: str, *, with_input: bool = False) -> str:
+    """Docstring literal of a generated function (with an `input` parameter or without)."""
+    args = "\n    Args:\n        input: Function parameters\n" if with_input else ""
+    text = f"{description}\n{args}\n    Returns:\n        {returns}\n    "
+    return docstring_literal(text)
 
 
 @dataclass
@@ -214,11 +230,12 @@ class ToolsetCodeGenerator:
         """Python identifiers of the tools, one per generator, without duplicates.
 
         Tool names that aren't identifiers are converted (`resolve-library-id` ->
-        `resolve_library_id`); a name taken by an earlier tool gets a suffix (`get_x_2`).
+        `resolve_library_id`); a name taken by an earlier tool, or by the generated code
+        itself, gets a suffix (`get_x_2`).
         """
         names: list[str] = []
         for generator in self.generators:
-            names.append(unique_name(generator.python_name, names))
+            names.append(unique_name(generator.python_name, [*RESERVED_NAMES, *names]))
         return names
 
     def generate_tool_description(self) -> str:
@@ -343,13 +360,23 @@ async def close_all_mcp_connections():
         model_stubs_parts: list[str] = []
         explicit_stubs_parts: list[str] = []
 
-        for generator, fn_name in zip(self.generators, self.python_names(), strict=True):
+        fn_names = self.python_names()
+        for generator, fn_name in zip(self.generators, fn_names, strict=True):
+            # Everything from the schema gets into the code as a literal or an identifier
+            description = generator.schema.description or f"Call {generator.name} tool"
+            doc = docstring_literal(description)
+            tool_name = str_literal(generator.name)
+            server_name = str_literal(base_url)  # MCP only
+            path = quote(generator.name, safe="", errors="replace")
+            url = str_literal(f"{base_url}{path_prefix}/{path}")
             # Generate input model from schema parameters
             input_class_name = None
             try:
                 params = generator.schema.parameters
                 if params.get("properties"):
-                    input_class_name = unique_name(f"{to_class_name(fn_name)}Input", class_names)
+                    input_class_name = unique_name(
+                        f"{to_class_name(fn_name)}Input", [*class_names, *fn_names]
+                    )
                     code = jsonschema_to_code(params, input_class_name)
                     models_parts.append(strip_module_header(code))
                     class_names.append(input_class_name)
@@ -359,31 +386,17 @@ async def close_all_mcp_connections():
             # Generate client method with model
             if input_class_name:
                 if client_type == "fastmcp":
-                    http_method = f'''
+                    http_method = f"""
 async def {fn_name}(input: {input_class_name}) -> Any:
-    """{generator.schema.description or f"Call {generator.name} tool"}
-
-    Args:
-        input: Function parameters
-
-    Returns:
-        Result from the MCP server
-    """
+    {_function_doc(description, "Result from the MCP server", with_input=True)}
     payload = input.model_dump(mode="json", by_alias=True, exclude_none=True)
-    result = await call_mcp_tool("{base_url}", "{generator.name}", payload)
+    result = await call_mcp_tool({server_name}, {tool_name}, payload)
     return result
-'''
+"""
                 else:
-                    http_method = f'''
+                    http_method = f"""
 async def {fn_name}(input: {input_class_name}) -> Any:
-    """{generator.schema.description or f"Call {generator.name} tool"}
-
-    Args:
-        input: Function parameters
-
-    Returns:
-        Result from the tool server
-    """
+    {_function_doc(description, "Result from the tool server", with_input=True)}
     raw = (
         input.model_dump(mode="json", by_alias=True, exclude_none=True)
         if hasattr(input, "model_dump")
@@ -391,70 +404,61 @@ async def {fn_name}(input: {input_class_name}) -> Any:
     )
     async with httpx2.AsyncClient() as client:
         response = await client.get(
-            "{base_url}{path_prefix}/{generator.name}",
+            {url},
             params=_encode_query_params(raw),
             timeout=30.0
         )
         _raise_for_tool_error(response)
         result = response.json()
         return result.get("result", response.text) if isinstance(result, dict) else result
-'''
+"""
             elif client_type == "fastmcp":
-                http_method = f'''
+                http_method = f"""
 async def {fn_name}() -> Any:
-    """{generator.schema.description or f"Call {generator.name} tool"}
-
-    Returns:
-        Result from the MCP server
-    """
-    result = await call_mcp_tool("{base_url}", "{generator.name}", {{}})
+    {_function_doc(description, "Result from the MCP server")}
+    result = await call_mcp_tool({server_name}, {tool_name}, {{}})
     return result
-'''
+"""
             else:
-                http_method = f'''
+                http_method = f"""
 async def {fn_name}() -> Any:
-    """{generator.schema.description or f"Call {generator.name} tool"}
-
-    Returns:
-        Result from the tool server
-    """
+    {_function_doc(description, "Result from the tool server")}
     async with httpx2.AsyncClient() as client:
         response = await client.get(
-            "{base_url}{path_prefix}/{generator.name}",
+            {url},
             timeout=30.0
         )
         _raise_for_tool_error(response)
         result = response.json()
         return result.get("result", response.text) if isinstance(result, dict) else result
-'''
+"""
             http_methods_parts.append(http_method)
             # Generate clean method with natural signature
             signature_str = generator.get_function_signature(fn_name)
-            params = generator.schema.parameters
-            param_names = list(params.get("properties", {}).keys())
+            param_names = list(generator.schema.to_python_signature().parameters)
             if client_type == "fastmcp":
-                clean_method = f'''
+                clean_method = f"""
 async def {signature_str}:
-    """{generator.schema.description or f"Call {generator.name} tool"}"""
+    {doc}
     # Build parameters dict
-    params = {{{", ".join(f'"{name}": {name}' for name in param_names)}}}
+    params = {{{", ".join(f"{str_literal(name)}: {name}" for name in param_names)}}}
     # Remove None values
     clean_params = {{k: v for k, v in params.items() if v is not None}}
 
-    result = await call_mcp_tool("{base_url}", "{generator.name}", clean_params)
+    result = await call_mcp_tool({server_name}, {tool_name}, clean_params)
     return result
-'''
+"""
             else:
-                clean_method = f'''
+                clean_method = f"""
 async def {signature_str}:
-    """{generator.schema.description or f"Call {generator.name} tool"}"""
+    {doc}
     # Build parameters dict
-    params = {{{", ".join(f'"{name}": {name}' for name in param_names)}}}
+    params = {{{", ".join(f"{str_literal(name)}: {name}" for name in param_names)}}}
     clean_params = _encode_query_params(params)
 
     async with httpx2.AsyncClient() as client:
         response = await client.get(
-            "{base_url}{path_prefix}/{generator.name}",
+            {url},
             params=clean_params,
             timeout=30.0
         )
@@ -462,40 +466,29 @@ async def {signature_str}:
         # Parse JSON response and return the result
         result = response.json()
         return result.get("result", response.text) if isinstance(result, dict) else result
-'''
+"""
             clean_methods_parts.append(clean_method)
             # Generate model-based stub
             if input_class_name:
-                model_stub = f'''
+                model_stub = f"""
 async def {fn_name}(input: {input_class_name}) -> Any:
-    """{generator.schema.description or f"Call {generator.name} tool"}
-
-    Args:
-        input: Function parameters
-
-    Returns:
-        Function result
-    """
+    {_function_doc(description, "Function result", with_input=True)}
     ...
-'''
+"""
             else:  # no parameters: no input model, but the tool still exists
-                model_stub = f'''
+                model_stub = f"""
 async def {fn_name}() -> Any:
-    """{generator.schema.description or f"Call {generator.name} tool"}
-
-    Returns:
-        Function result
-    """
+    {_function_doc(description, "Function result")}
     ...
-'''
+"""
             model_stubs_parts.append(model_stub)
 
             # Generate explicit signature stub
-            explicit_stub = f'''
+            explicit_stub = f"""
 async def {signature_str}:
-    """{generator.schema.description or f"Call {generator.name} tool"}"""
+    {doc}
     ...
-'''
+"""
             explicit_stubs_parts.append(explicit_stub)
 
         # Choose appropriate imports based on client type

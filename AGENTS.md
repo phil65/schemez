@@ -45,7 +45,8 @@ into `__all__`; `tests/test_lazy_imports.py` checks they agree and that every na
   operations (`callable_factory.py`).
 - `storage/model_store.py`: `ModelStore[T]`, async SQLite persistence of models (aiosqlite).
 - Smaller modules: `code.py` (`PythonCode`/`JSONCode`/`TOMLCode`/`YAMLCode` validated code strings),
-  `commented_yaml.py` (YAML with field descriptions as comments), `generators.py` (`SchemaDataGenerator`,
+  `plain_yaml.py` (`PlainLoader`: for all YAML that isn't the user's own config; yamling's safe mode still has
+  `!include` and `!ENV`), `commented_yaml.py` (YAML with field descriptions as comments), `generators.py` (`SchemaDataGenerator`,
   test data from JSON schema), `docstrings.py` (griffe-based docstring parsing), `bind_kwargs.py`,
   `pydantic_types.py`, `log.py`.
 

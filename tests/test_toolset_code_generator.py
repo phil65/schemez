@@ -306,3 +306,54 @@ def test_route_handles_errors_async_callable_objects_bound_and_posonly() -> None
     assert client.get("/tools/echo?text=hello").json() == {"result": "hello"}
     assert client.get("/tools/bound?text=world").json() == {"result": "hi:world"}
     assert client.get("/tools/add?a=1&b=2").json() == {"result": 3}
+
+
+def test_tools_do_not_replace_names_of_the_generated_code() -> None:
+    from schemez import FunctionSchema
+
+    names = [
+        *("__builtins__", "httpx2", "json", "_raise_for_tool_error", "Client", "call_mcp_tool"),
+        *("LookupInput", "lookup", "ﬁnd"),
+    ]
+    schemas = [
+        FunctionSchema(name=n, parameters={"type": "object", "properties": {"q": {}}})
+        for n in names
+    ]
+    toolset = ToolsetCodeGenerator.from_schemas(schemas)
+    assert toolset.python_names() == [
+        "__builtins___2",
+        "httpx2_2",
+        "json_2",
+        "_raise_for_tool_error_2",
+        "Client_2",
+        "call_mcp_tool_2",
+        "LookupInput",
+        "lookup",
+        "find",  # as Python reads the name in source code
+    ]
+    code = toolset.generate_code(args_format="model")
+    assert "async def lookup(input: LookupInput_2)" in code
+    assert "/tools/call_mcp_tool" in code
+
+
+async def test_client_reaches_tools_with_any_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The name is encoded in the URL, so that it stays the last part of the path."""
+    fastapi = pytest.importorskip("fastapi")
+    import httpx2
+
+    from schemez import ToolCodeGenerator, create_schema
+
+    names = ["a/b", "what?", "50%", "../x", "müsli", "plain-name.v1"]
+    app = fastapi.FastAPI()
+    toolset = ToolsetCodeGenerator([
+        ToolCodeGenerator(create_schema(find, name_override=n), find, name_override=n)
+        for n in names
+    ])
+    toolset.add_all_routes(app)
+    client = httpx2.AsyncClient
+    transport = httpx2.ASGITransport(app=app)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda: client(transport=transport))
+    namespace: dict = {}
+    exec(toolset.generate_code(), namespace)
+    for name in toolset.python_names():
+        assert await namespace[name](query=name) == name

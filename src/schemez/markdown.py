@@ -496,7 +496,7 @@ def model_to_markdown(
     if display_mode == "yaml":
         import yamling
 
-        from schemez.commented_yaml import process_yaml_lines
+        from schemez.commented_yaml import process_yaml_lines, to_yaml_data
         from schemez.generators import SchemaDataGenerator
 
         json_schema = model.model_json_schema()
@@ -539,7 +539,7 @@ def model_to_markdown(
             yaml_data = {wrapped_in: yaml_data}
 
         base_yaml = yamling.dump_yaml(
-            yaml_data,
+            to_yaml_data(yaml_data),
             sort_keys=False,
             indent=indent,
             default_flow_style=None,
@@ -668,7 +668,7 @@ def instance_to_markdown(
     if display_mode == "yaml":
         import yamling
 
-        from schemez.commented_yaml import process_yaml_lines
+        from schemez.commented_yaml import process_yaml_lines, to_yaml_data
 
         yaml_data: dict[str, Any] | list[Any] = instance.model_dump(
             exclude_none=exclude_none,
@@ -689,7 +689,7 @@ def instance_to_markdown(
             yaml_data = {wrapped_in: yaml_data}
 
         base_yaml = yamling.dump_yaml(
-            yaml_data,
+            to_yaml_data(yaml_data),
             sort_keys=False,
             indent=indent,
             default_flow_style=None,

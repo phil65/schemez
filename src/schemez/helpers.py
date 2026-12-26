@@ -1,5 +1,6 @@
 """Helpers for BaseModels."""
 
+import ast
 import collections.abc
 import contextlib
 import importlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import types
 import typing
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+import unicodedata
 from urllib.request import urlopen
 
 from pydantic import BaseModel, RootModel
@@ -86,13 +88,47 @@ def strip_module_header(code: str) -> str:
     return code.split("from __future__ import annotations\n", 1)[-1].strip()
 
 
+RESERVED_NAMES = frozenset({
+    *("__all__", "__builtins__", "_result", "Any", "BaseModel", "ConfigDict", "Field"),
+    *("Literal", "RootModel", "typing", "json", "httpx2", "Client", "SERVERS"),
+    *("_clients", "get_mcp_client", "call_mcp_tool", "close_all_mcp_connections"),
+    *("_encode_query_params", "_raise_for_tool_error"),
+})
+"""Names the generated modules and namespaces use themselves: no tool may replace them."""
+
+
+def str_literal(text: str) -> str:
+    """Source of a string literal for any text: in double quotes if possible, else its repr.
+
+    Generated code must not contain text from a schema in another form than this,
+    `docstring_literal` or `to_identifier`: a quote in it would end the literal.
+    """
+    if text.isprintable() and "\\" not in text and '"' not in text:
+        return f'"{text}"'
+    return repr(text)
+
+
+def docstring_literal(text: str) -> str:
+    """Source of a string literal for any text: triple-quoted if possible, else its repr."""
+    if (
+        all(c.isprintable() or c == "\n" for c in text)
+        and "\\" not in text
+        and '"""' not in text
+        and not text.endswith('"')
+    ):
+        return f'"""{text}"""'
+    return repr(text)
+
+
 def to_identifier(name: str) -> str:
     """A Python identifier for a tool name (`resolve-library-id` -> `resolve_library_id`).
 
     Characters not allowed in identifiers become `_`, a leading digit gets a `_` prefix
-    and keywords a `_` suffix (`import` -> `import_`).
+    and keywords a `_` suffix (`import` -> `import_`). The result is normalized, as
+    Python does it with names in source code.
     """
     ident = "".join(c if f"_{c}".isidentifier() else "_" for c in name) or "_"
+    ident = unicodedata.normalize("NFKC", ident)
     if not ident.isidentifier():  # a leading digit
         ident = f"_{ident}"
     return f"{ident}_" if keyword.iskeyword(ident) else ident
@@ -101,7 +137,7 @@ def to_identifier(name: str) -> str:
 def to_class_name(name: str) -> str:
     """A class name for a tool or model name (`resolve-library-id` -> `ResolveLibraryId`)."""
     if name.isidentifier() and name[0].isupper():
-        return name
+        return unicodedata.normalize("NFKC", name)
     name = "".join(word[:1].upper() + word[1:] for word in to_identifier(name).split("_"))
     return name if name[:1].isupper() else f"Tool{name}"
 
@@ -209,14 +245,55 @@ def merge_models[T: BaseModel](base: T, overlay: T) -> T:
     return base.__class__.model_validate(merged_data)
 
 
+_SAFE_TYPES: dict[str, Any] = {
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "list": list,
+    "dict": dict,
+    "set": set,
+    "tuple": tuple,
+    "Any": Any,
+    # Add other safe types as needed
+}
+
+
+def _resolve_type_node(node: ast.expr) -> Any:
+    """Build a type from the syntax tree of a type string, using only `_SAFE_TYPES`.
+
+    Raises:
+        ValueError: If the expression has anything else in it
+    """
+    match node:
+        case ast.Name(id=name) if name in _SAFE_TYPES:
+            return _SAFE_TYPES[name]
+        case ast.Constant(value=None):
+            return None
+        case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+            return _resolve_type_node(left) | _resolve_type_node(right)
+        case ast.Subscript(value=ast.Name(id="tuple"), slice=ast.Tuple(elts=[item, end])) if (
+            isinstance(end, ast.Constant) and end.value is ...
+        ):
+            return tuple[_resolve_type_node(item), ...]
+        case ast.Subscript(value=ast.Name() as generic, slice=ast.Tuple(elts=items)):
+            return _resolve_type_node(generic)[tuple(_resolve_type_node(i) for i in items)]
+        case ast.Subscript(value=ast.Name() as generic, slice=item):
+            return _resolve_type_node(generic)[_resolve_type_node(item)]
+        case _:
+            msg = f"Not allowed in a type: {ast.unparse(node)}"
+            raise ValueError(msg)
+
+
 def resolve_type_string(type_string: str, safe: bool = True) -> type:
     """Convert a string representation to an actual Python type.
 
     Args:
         type_string: String representation of a type (e.g. "list[str]", "int")
-        safe: If True, uses a limited set of allowed types. If False, allows any valid
-              Python type expression but has potential security implications
-              if input is untrusted
+        safe: If True, nothing is evaluated: only str, int, float, bool, list, dict, set,
+              tuple, Any and None are allowed, with type arguments and unions (`X | None`).
+              If False, allows any valid Python type expression but has potential
+              security implications if input is untrusted
 
     Returns:
         The corresponding Python type
@@ -225,22 +302,8 @@ def resolve_type_string(type_string: str, safe: bool = True) -> type:
         ValueError: If the type string cannot be resolved
     """
     if safe:
-        # Create a safe context with just the allowed types
-        type_context = {
-            "str": str,
-            "int": int,
-            "float": float,
-            "bool": bool,
-            "list": list,
-            "dict": dict,
-            "set": set,
-            "tuple": tuple,
-            "Any": Any,
-            # Add other safe types as needed
-        }
-
         try:
-            return eval(type_string, {"__builtins__": {}}, type_context)
+            return _resolve_type_node(ast.parse(type_string.strip(), mode="eval").body)
         except Exception as e:
             msg = f"Failed to resolve type {type_string} in safe mode"
             raise ValueError(msg) from e

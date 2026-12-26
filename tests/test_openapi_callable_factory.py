@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 from typing import Any, get_args
 
+import httpx2
 import pytest
 
 from schemez import create_schema
@@ -58,7 +59,7 @@ async def test_callable_builds_the_request() -> None:
 
 
 async def test_path_parameters_are_url_encoded() -> None:
-    """A value can't change the path: `/`, `?`, `#` and `..` stay inside the segment."""
+    """`/`, `?` and `#` in a value don't end the segment."""
     paths: list[str] = []
 
     async def handler(**kwargs: Any) -> dict[str, Any]:
@@ -73,6 +74,32 @@ async def test_path_parameters_are_url_encoded() -> None:
     func = OpenAPICallableFactory({}, handler).create_callable("get_file", config)
     await func(name="../admin?x=1#y")
     assert paths == ["/files/..%2Fadmin%3Fx%3D1%23y"]
+
+
+@pytest.mark.parametrize(
+    ("value", "path"),
+    [
+        (".", "/files/%2E/tags/%2E%2E"),
+        ("..", "/files/%2E%2E/tags/...."),
+        ("...", "/files/.../tags/......"),
+        ("a..b", "/files/a..b/tags/a..ba..b"),
+        ("%2e%2e", "/files/%252e%252e/tags/%252e%252e%252e%252e"),
+    ],
+)
+async def test_dots_in_the_path_are_encoded(value: Any, path: str) -> None:
+    """A `..` would lead to another operation: clients resolve it before they send."""
+
+    async def handler(path: str, **kwargs: Any) -> dict[str, Any]:
+        return {"path": path, "sent": httpx2.URL("http://host").join(path).raw_path.decode()}
+
+    names = ("name", "a", "b")
+    config = {
+        "method": "delete",
+        "path": "/files/{name}/tags/{a}{b}",
+        "parameters": [{"name": name, "in": "path", "required": True} for name in names],
+    }
+    func = OpenAPICallableFactory({}, handler).create_callable("delete_tag", config)
+    assert await func(**dict.fromkeys(names, value)) == {"path": path, "sent": path}
 
 
 _LIST_CONFIG = {

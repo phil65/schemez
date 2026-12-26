@@ -463,3 +463,24 @@ async def test_client_serializes_dates_and_returns_decoded_json(
     monkeypatch.setattr(httpx2, "AsyncClient", LocalClient)
     result = await add_event(input_cls(title="Launch", day="2026-01-01"))
     assert result == "line 1\nLaunch 2026-01-01"
+
+
+async def test_tool_names_become_identifiers(mock_handler: MockToolHandler):
+    """The functions are found by the name of the tool, which also stays in the URL."""
+    pytest.importorskip("oxmodel")
+    params = {"type": "object", "properties": {"q": {"type": "string"}}}
+    names = ["resolve-library-id", "import", "get-x", "get_x", "Field", "GetXInput"]
+    schemas: list[Any] = [
+        {"name": n, "description": r"Reads C:\Users", "parameters": params} for n in names
+    ]
+    executor = HttpToolExecutor(schemas, mock_handler)
+    tools = await executor.get_tool_functions()
+    assert {name: func.__name__ for name, func in tools.items()} == {
+        "resolve-library-id": "resolve_library_id",
+        "import": "import_",
+        "get-x": "get_x",
+        "get_x": "get_x_2",
+        "Field": "Field_2",
+        "GetXInput": "GetXInput_3",
+    }
+    assert "/tools/resolve-library-id" in await executor.generate_tools_code()
