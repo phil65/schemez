@@ -349,3 +349,27 @@ def test_model_union_to_markdown_tagged_members() -> None:
 
     tagged = TaggedInner | Annotated[Outer, Tag("outer")]
     assert model_union_to_markdown(tagged) == model_union_to_markdown(Inner | Outer)
+
+
+def test_markdown_table_escapes_pipes_newlines_unions_and_honors_include_defaults() -> None:
+    class Sub(Schema):
+        size: int = Field(default=1, description="Size in cm.")
+
+    class Config(Schema):
+        name: str | None = Field(default=None, description="First line.\n\nSecond paragraph.")
+        value: int | str = 3
+        sub: Sub = Field(default_factory=Sub)
+
+    md = Config().model_dump_markdown(include_defaults=False, include_values=False)
+    assert "| Name | Type | Required | Description |" in md
+    assert "| Default |" not in md
+    assert r"| `name` | `str \| None` |  | First line. Second paragraph. |" in md
+    assert r"| `value` | `int \| str` |  |  |" in md
+    assert r"int \| str \| None" not in md
+
+    md_with_values = Config(name="a|b\nc").model_dump_markdown(include_values=True)
+    assert r'`"a\|b c"`' in md_with_values
+
+    yaml_md = instance_to_markdown(Config(), display_mode="yaml", as_listitem=False)
+    assert "name: null  # First line." in yaml_md
+    assert "  size: 1  # Size in cm." in yaml_md

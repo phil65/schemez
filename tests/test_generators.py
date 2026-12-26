@@ -1,10 +1,26 @@
 """Test data generation from JSON schema."""
 
+from datetime import date, datetime, time, timedelta
+import ipaddress
 from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import (
+    UUID1,
+    UUID4,
+    UUID7,
+    BaseModel,
+    Field,
+    HttpUrl,
+    IPvAnyAddress,
+    IPvAnyInterface,
+    IPvAnyNetwork,
+    TypeAdapter,
+    create_model,
+)
 import pytest
 
+from schemez import Schema
 from schemez.generators import SchemaDataGenerator
 
 
@@ -127,3 +143,52 @@ def test_floats_with_wide_limits_are_like_integers() -> None:
     values = [SchemaDataGenerator(schema, seed=seed).generate() for seed in range(4)]
     assert values == [1, 2, 3, 1]
     assert SchemaDataGenerator(schema).generate_maximal() == 3  # noqa: PLR2004
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    [
+        date,
+        datetime,
+        time,
+        timedelta,
+        UUID,
+        HttpUrl,
+        ipaddress.IPv4Address,
+        ipaddress.IPv6Address,
+        Annotated[str, Field(max_length=5)],
+        Annotated[str, Field(min_length=3, max_length=5)],
+        Annotated[int, Field(multiple_of=7, ge=1)],
+        Annotated[float, Field(multiple_of=0.5, gt=0.0, lt=3.0)],
+        dict[UUID, int],
+        UUID1,
+        UUID4,
+        UUID7,
+        ipaddress.IPv4Network,
+        ipaddress.IPv6Network,
+        ipaddress.IPv4Interface,
+        ipaddress.IPv6Interface,
+        IPvAnyAddress,
+        IPvAnyInterface,
+        IPvAnyNetwork,
+        bytes,
+        Annotated[bytes, Field(min_length=32, max_length=32)],
+        Annotated[bytes, Field(max_length=4)],
+        Annotated[str, Field(min_length=50, json_schema_extra={"format": "uri"})],
+        Annotated[str, Field(max_length=5, json_schema_extra={"format": "uri"})],
+        Annotated[float, Field(multiple_of=0.1, gt=0.3)],
+        Annotated[float, Field(multiple_of=0.01, lt=0.07)],
+        Annotated[float, Field(multiple_of=0.01, ge=0.29, le=0.29)],
+        Annotated[int, Field(multiple_of=10, ge=10**18 + 10)],
+        Annotated[int, Field(multiple_of=2, le=2**63 - 1)],
+        Annotated[int, Field(multiple_of=10, ge=10**18 + 1, le=10**18 + 19)],
+    ],
+)
+@pytest.mark.parametrize("mode", ["minimal", "default", "maximal"])
+def test_generate_test_data_handles_formats_lengths_multiples_and_property_names(
+    field_type: object,
+    mode: Literal["minimal", "default", "maximal"],
+) -> None:
+    model = create_model("Model", __base__=Schema, value=(field_type, ...))
+    instance = model.generate_test_data(mode=mode)
+    assert instance is not None
