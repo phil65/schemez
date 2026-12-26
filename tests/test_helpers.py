@@ -185,6 +185,46 @@ class _Dog(BaseModel):
     type: Literal["dog"] = "dog"
 
 
+def test_merge_models_takes_the_overlay_member_of_a_union() -> None:
+    class Cfg(Schema):
+        pet: _Cat | _Dog = Field(default_factory=_Cat)
+        pets: list[Annotated[_Cat | _Dog, Field(discriminator="type")]] = Field(default=[])
+
+    merged = Cfg(pet=_Cat(), pets=[_Cat()]).merge(Cfg(pet=_Dog(), pets=[_Dog()]))
+    assert merged == Cfg(pet=_Dog(), pets=[_Cat(), _Dog()])
+
+
+def test_merge_models_keeps_equal_list_items_once() -> None:
+    class Db(BaseModel):
+        host: str
+        port: int = 1
+        user: str | None = None
+
+    class Cfg(Schema):
+        items: list[Db] = Field(default=[])
+
+    cfg = Cfg(items=[Db(host="a")])
+    assert cfg.merge(cfg) == cfg
+    assert cfg.merge(Cfg(items=[Db(host="a"), Db(host="b")])).items == [Db(host="a"), Db(host="b")]
+
+
+def test_merge_models_sees_overlay_values_changed_in_place() -> None:
+    class Db(BaseModel):
+        host: str = "localhost"
+        port: int = 1
+
+    class Cfg(Schema):
+        tags: list[str] = Field(default=[])
+        db: Db = Field(default_factory=Db)
+
+    overlay = Cfg()
+    base = Cfg(tags=["a"], db=Db(host="prod"))
+    assert base.merge(overlay) == base
+    overlay.tags.append("b")
+    overlay.db.port = 9
+    assert base.merge(overlay) == Cfg(tags=["a", "b"], db=Db(host="prod", port=9))
+
+
 type _Pet = _Cat | _Dog
 
 

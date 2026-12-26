@@ -178,7 +178,7 @@ class Schema(BaseModel):
         )
 
     def merge(self, other: Self) -> Self:
-        """Merge with another instance by overlaying its non-None values."""
+        """Merge with another instance by overlaying the fields it sets (None doesn't count)."""
         from schemez.helpers import merge_models
 
         return merge_models(self, other)
