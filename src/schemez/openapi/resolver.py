@@ -167,7 +167,8 @@ def parse_yaml(text: str, url: str) -> dict[str, Any]:
         TypeError: If it has something else than a mapping
     """
     if is_local(url):
-        return yamling.load_yaml(text, mode="safe", verify_type=dict)
+        # yamling 2.2 only includes files below a base path
+        return yamling.load_yaml(text, mode="safe", include_base_path=".", verify_type=dict)
     data = load_plain_yaml(text)
     if not isinstance(data, dict):
         msg = f"Expected a mapping, got {type(data).__name__}"
