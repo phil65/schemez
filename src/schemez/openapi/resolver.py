@@ -4,10 +4,10 @@ from typing import Any, Self
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx2
-import yaml
 import yamling
 
 from schemez.log import get_logger
+from schemez.plain_yaml import load_plain_yaml
 
 
 logger = get_logger(__name__)
@@ -168,7 +168,7 @@ def parse_yaml(text: str, url: str) -> dict[str, Any]:
     """
     if is_local(url):
         return yamling.load_yaml(text, mode="safe", verify_type=dict)
-    data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    data = load_plain_yaml(text)
     if not isinstance(data, dict):
         msg = f"Expected a mapping, got {type(data).__name__}"
         raise TypeError(msg)

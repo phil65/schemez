@@ -28,11 +28,13 @@ class YAMLCode(BaseCode):
     @field_validator("code")
     @classmethod
     def validate_syntax(cls, code: str) -> str:
-        import yamling
+        import yaml
+
+        from schemez.plain_yaml import load_plain_yaml
 
         try:
-            yamling.load_yaml(code, mode="safe")  # syntax only, never build objects
-        except (yamling.ParsingError, yamling.YAMLError) as e:
+            load_plain_yaml(code)
+        except yaml.YAMLError as e:
             msg = f"Invalid YAML syntax: {e}"
             raise ValueError(msg) from e
         else:

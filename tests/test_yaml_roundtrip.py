@@ -23,7 +23,7 @@ from pydantic import (
 import pytest
 import yamling
 
-from schemez import Schema
+from schemez import Schema, YAMLCode
 from schemez.commented_yaml import create_yaml_description
 
 
@@ -145,19 +145,41 @@ def test_python_tags_in_referenced_files_are_rejected(
     monkeypatch.chdir(tmp_path)
     base = tmp_path / "base.yaml"
     base.write_text("x: 5\n")
-    assert Config.from_yaml(f"{key}\n", inherit_path=tmp_path).x in (5, {"x": 5})
+    config = Config.from_yaml(f"{key}\n", inherit_path=tmp_path, config_tags=True)
+    assert config.x in (5, {"x": 5})
     marker = tmp_path / "marker"
     base.write_text(f"x: {HOSTILE.format(path=marker)}\n")
     with pytest.raises(yamling.YAMLError):
-        Config.from_yaml(f"{key}\n", inherit_path=tmp_path)
+        Config.from_yaml(f"{key}\n", inherit_path=tmp_path, config_tags=True)
     assert not marker.exists()
 
 
-def test_env_tag_still_works(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_env_tag(monkeypatch: pytest.MonkeyPatch) -> None:
     class Config(Schema):
         port: int
 
     monkeypatch.setenv("SCHEMEZ_TEST_PORT", "8080")
-    assert Config.from_yaml("port: !ENV SCHEMEZ_TEST_PORT\n").port == 8080  # noqa: PLR2004
+    text = "port: !ENV SCHEMEZ_TEST_PORT\n"
+    assert Config.from_yaml(text, config_tags=True).port == 8080  # noqa: PLR2004
+    with pytest.raises(yamling.YAMLError, match="could not determine a constructor"):
+        Config.from_yaml(text)
     with pytest.raises(ValidationError):
         Config.from_yaml("port: x\n")
+
+
+@pytest.mark.parametrize("options", ["", ", mode: w"])
+def test_include_needs_config_tags(options: str, tmp_path: Path) -> None:
+    class Config(Schema):
+        x: Any = None
+
+    file = tmp_path / "file.yaml"
+    file.write_text("y: 5\n")
+    tag = f"!include {{urlpath: '{file.as_posix()}'{options}}}"
+    with pytest.raises(yamling.YAMLError, match="could not determine a constructor"):
+        Config.from_yaml(f"x: {tag}\n")
+    with pytest.raises(ValidationError, match="could not determine a constructor"):
+        YAMLCode(code=f"x: {tag}\n")
+    (tmp_path / "base.yaml").write_text(f"x: {tag}\n")
+    with pytest.raises(yamling.YAMLError, match="could not determine a constructor"):
+        Config.from_yaml("INHERIT: base.yaml\n", inherit_path=tmp_path)
+    assert file.read_text() == "y: 5\n"

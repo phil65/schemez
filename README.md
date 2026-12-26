@@ -141,6 +141,9 @@ config.model_dump_markdown()  # markdown table documenting the model and its val
 AppConfig.generate_test_data(mode="minimal")  # valid instance generated from the schema
 ```
 
+`from_yaml` only takes plain YAML. For a config of your own with environment variables
+(`port: !ENV PORT`) or files (`!include db.yaml`), pass `config_tags=True`.
+
 More class methods: `Schema.for_function(func)` and `Schema.for_class_ctor(cls)` build models from
 signatures, `Schema.from_json_schema(json_schema)` builds one from JSON Schema (`codegen` extra),
 `to_python_code()` emits model source code, and `merge()` / `iter_submodels()` work on instances.

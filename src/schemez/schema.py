@@ -223,18 +223,30 @@ class Schema(BaseModel):
         )
 
     @classmethod
-    def from_yaml(cls, content: str, inherit_path: JoinablePathLike | None = None) -> Self:
+    def from_yaml(
+        cls,
+        content: str,
+        inherit_path: JoinablePathLike | None = None,
+        *,
+        config_tags: bool = False,
+    ) -> Self:
         """Create from YAML string.
 
         Only plain YAML types are loaded: `!!python/...` tags are an error.
 
         Args:
             content: The YAML text
-            inherit_path: Base path for files named by an `INHERIT` key
+            inherit_path: Base path for files named by an `INHERIT` key. They can be anywhere,
+                          so only pass it for text of your own
+            config_tags: Also load environment variables (`!ENV NAME`) and files (`!include`).
+                         Only use this for text of your own; without it, the tags are an error
         """
         import yamling
 
-        data = yamling.load_yaml(content, mode="safe", resolve_inherit=inherit_path or False)
+        from schemez.plain_yaml import PlainLoader
+
+        mode: Any = "safe" if config_tags else PlainLoader
+        data = yamling.load_yaml(content, mode=mode, resolve_inherit=inherit_path or False)
         return cls.model_validate(data)
 
     @classmethod
