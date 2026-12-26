@@ -3,7 +3,16 @@
 import importlib
 import inspect
 import types
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    TypeAliasType,
+    Union,
+    get_args,
+    get_origin,
+)
 
 
 if TYPE_CHECKING:
@@ -740,6 +749,20 @@ def instance_to_markdown(
     return result
 
 
+def _unwrap_union_annotation(annotation: Any) -> Any:
+    """Resolve aliases and metadata around unions and their members."""
+    seen: set[int] = set()
+    while id(annotation) not in seen:
+        seen.add(id(annotation))
+        if isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
+        elif get_origin(annotation) is Annotated:
+            annotation = get_args(annotation)[0]
+        else:
+            break
+    return annotation
+
+
 def model_union_to_markdown(
     union_type: Any,  # type | str | types.UnionType | typing._SpecialForm,
     *,
@@ -791,12 +814,8 @@ def model_union_to_markdown(
     if isinstance(union_type, str):
         union_type = _resolve_from_import_path(union_type)
 
-    # Unwrap Annotated if needed
+    union_type = _unwrap_union_annotation(union_type)
     origin = get_origin(union_type)
-    if origin is Annotated:
-        # Get the actual type from Annotated[Union[...], ...]
-        union_type = get_args(union_type)[0]
-        origin = get_origin(union_type)
 
     # Check if it's a Union type
     if origin not in (Union, types.UnionType):  # Check if it's a Union
@@ -804,7 +823,7 @@ def model_union_to_markdown(
         raise TypeError(msg)
 
     # Get all types in the union
-    union_args = get_args(union_type)
+    union_args = map(_unwrap_union_annotation, get_args(union_type))
 
     # Filter for BaseModel classes
     model_classes = [

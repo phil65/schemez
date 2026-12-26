@@ -1,12 +1,15 @@
 """Tests for markdown conversion functionality."""
 
-from pydantic import Field
+from typing import Annotated
+
+from pydantic import Field, Tag
 
 from schemez import Schema
 from schemez.markdown import (
     DEFAULT_TEMPLATE,
     instance_to_markdown,
     model_to_markdown,
+    model_union_to_markdown,
     schema_to_markdown_context,
 )
 
@@ -333,3 +336,16 @@ def test_header_style_instance():
     )
     assert 'title="Outer"' in md_pymdownx
     assert 'linenums="1"' in md_pymdownx
+
+
+def test_model_union_to_markdown_alias() -> None:
+    type Models = Inner | Outer
+
+    assert model_union_to_markdown(Models) == model_union_to_markdown(Inner | Outer)
+
+
+def test_model_union_to_markdown_tagged_members() -> None:
+    type TaggedInner = Annotated[Inner, Tag("inner")]
+
+    tagged = TaggedInner | Annotated[Outer, Tag("outer")]
+    assert model_union_to_markdown(tagged) == model_union_to_markdown(Inner | Outer)
