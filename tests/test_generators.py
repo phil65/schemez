@@ -5,7 +5,19 @@ import ipaddress
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, create_model
+from pydantic import (
+    UUID1,
+    UUID4,
+    UUID7,
+    BaseModel,
+    Field,
+    HttpUrl,
+    IPvAnyAddress,
+    IPvAnyInterface,
+    IPvAnyNetwork,
+    TypeAdapter,
+    create_model,
+)
 import pytest
 
 from schemez import Schema
@@ -149,6 +161,27 @@ def test_floats_with_wide_limits_are_like_integers() -> None:
         Annotated[int, Field(multiple_of=7, ge=1)],
         Annotated[float, Field(multiple_of=0.5, gt=0.0, lt=3.0)],
         dict[UUID, int],
+        UUID1,
+        UUID4,
+        UUID7,
+        ipaddress.IPv4Network,
+        ipaddress.IPv6Network,
+        ipaddress.IPv4Interface,
+        ipaddress.IPv6Interface,
+        IPvAnyAddress,
+        IPvAnyInterface,
+        IPvAnyNetwork,
+        bytes,
+        Annotated[bytes, Field(min_length=32, max_length=32)],
+        Annotated[bytes, Field(max_length=4)],
+        Annotated[str, Field(min_length=50, json_schema_extra={"format": "uri"})],
+        Annotated[str, Field(max_length=5, json_schema_extra={"format": "uri"})],
+        Annotated[float, Field(multiple_of=0.1, gt=0.3)],
+        Annotated[float, Field(multiple_of=0.01, lt=0.07)],
+        Annotated[float, Field(multiple_of=0.01, ge=0.29, le=0.29)],
+        Annotated[int, Field(multiple_of=10, ge=10**18 + 10)],
+        Annotated[int, Field(multiple_of=2, le=2**63 - 1)],
+        Annotated[int, Field(multiple_of=10, ge=10**18 + 1, le=10**18 + 19)],
     ],
 )
 @pytest.mark.parametrize("mode", ["minimal", "default", "maximal"])

@@ -373,15 +373,16 @@ def _format_str(fmt: str, seed: int) -> str | None:  # noqa: PLR0911
             return f"user{seed}@example.com"
         case "uri" | "iri" | "uri-reference":
             return f"https://example.com/resource{seed}"
-        case "uuid":
-            return f"12345678-1234-4234-8234-12345678{seed % 10000:04d}"
-        case "ipv4":
+        case "uuid" | "uuid1" | "uuid3" | "uuid4" | "uuid5" | "uuid6" | "uuid7" | "uuid8":
+            version = fmt.removeprefix("uuid") or "4"
+            return f"12345678-1234-{version}234-8234-12345678{seed % 10000:04d}"
+        case "ipv4" | "ipv4interface" | "ipvanyaddress" | "ipvanyinterface":
             return f"192.0.2.{seed % 254 + 1}"
-        case "ipv6":
+        case "ipv6" | "ipv6interface":
             return f"2001:db8::{seed % 65535 + 1:x}"
-        case "ipv4-network":
+        case "ipv4network" | "ipvanynetwork":
             return "192.0.2.0/24"
-        case "ipv6-network":
+        case "ipv6network":
             return "2001:db8::/32"
         case "hostname" | "idn-hostname":
             return f"host{seed}.example.com"
@@ -391,10 +392,18 @@ def _format_str(fmt: str, seed: int) -> str | None:  # noqa: PLR0911
             return "YQ=="
         case "regex":
             return "^a+$"
-        case "binary" | "path":
+        case "path":
             return f"/tmp/file{seed}.txt"
         case _:
             return None
+
+
+def _formatted(schema: dict[str, Any], seed: int) -> str | None:
+    """The string for the `format` of a schema, if there is one within the length limits."""
+    value = _format_str(schema.get("format", ""), seed)
+    if value is None or len(value) < schema.get("minLength", 0):
+        return None
+    return value if len(value) <= schema.get("maxLength", len(value)) else None
 
 
 def _repeat_to_length(unit: str, length: int) -> str:
@@ -408,7 +417,7 @@ def _str_gen(schema: dict[str, Any], seed: int = 0) -> str:
     """Generate a string from a JSON Schema string type."""
     if schema.get("maxLength") == 0:
         return ""
-    if (fmt := schema.get("format")) and (formatted := _format_str(fmt, seed)) is not None:
+    if (formatted := _formatted(schema, seed)) is not None:
         return formatted
     max_len = schema.get("maxLength")
     if (min_len := schema.get("minLength")) is not None:
@@ -423,13 +432,23 @@ def _str_gen_maximal(schema: dict[str, Any], seed: int = 0) -> str:
     """Generate maximal string data."""
     if schema.get("maxLength") == 0:
         return ""
-    if (fmt := schema.get("format")) and (formatted := _format_str(fmt, seed)) is not None:
+    if (formatted := _formatted(schema, seed)) is not None:
         return formatted
     min_len = schema.get("minLength", 1)
     if (max_len := schema.get("maxLength")) is not None:
         effective_max = max(min_len, min(max_len, 100)) if min_len <= max_len else max_len
         return _repeat_to_length(_char(seed=seed), effective_max)
     return _repeat_to_length(_char(seed=seed), max(min_len, 10))
+
+
+def _round_up(value: float, step: int) -> int:
+    """The first multiple of `step` from `value` on, exact for big integers."""
+    return -int(-value // step) * step
+
+
+def _round_down(value: float, step: int) -> int:
+    """The last multiple of `step` up to `value`, exact for big integers."""
+    return int(value // step) * step
 
 
 def _int_gen(schema: dict[str, Any], seed: int = 0) -> int:  # noqa: PLR0911
@@ -449,15 +468,15 @@ def _int_gen(schema: dict[str, Any], seed: int = 0) -> int:  # noqa: PLR0911
     if (step := schema.get("multipleOf")) and step > 0 and float(step).is_integer():
         step_int = int(step)
         if minimum is not None and maximum is not None:
-            first = math.ceil(minimum / step_int) * step_int
-            last = math.floor(maximum / step_int) * step_int
+            first = _round_up(minimum, step_int)
+            last = _round_down(maximum, step_int)
             if first <= last:
                 count = (last - first) // step_int + 1
                 return first + (seed % count) * step_int
         elif minimum is not None:
-            return math.ceil(minimum / step_int) * step_int + seed * step_int
+            return _round_up(minimum, step_int) + seed * step_int
         elif maximum is not None:
-            return math.floor(maximum / step_int) * step_int - seed * step_int
+            return _round_down(maximum, step_int) - seed * step_int
         else:
             return seed * step_int
 
@@ -478,10 +497,12 @@ def _float_gen(schema: dict[str, Any], seed: int = 0, *, maximal: bool = False) 
         d_step = Decimal(str(step))
         k_min: int | None = None
         if low is not None:
-            k_min = math.ceil(low / step) if "minimum" in schema else math.floor(low / step) + 1
+            k_low = Decimal(str(low)) / d_step  # exact, 0.3 / 0.1 isn't 3 for floats
+            k_min = math.ceil(k_low) if "minimum" in schema else math.floor(k_low) + 1
         k_max: int | None = None
         if high is not None:
-            k_max = math.floor(high / step) if "maximum" in schema else math.ceil(high / step) - 1
+            k_high = Decimal(str(high)) / d_step
+            k_max = math.floor(k_high) if "maximum" in schema else math.ceil(k_high) - 1
         if k_min is not None and k_max is not None and k_min <= k_max:
             k = k_max if maximal else k_min + seed % (k_max - k_min + 1)
         elif k_max is not None:
@@ -538,9 +559,9 @@ def _int_gen_maximal(schema: dict[str, Any]) -> int:
     if (step := schema.get("multipleOf")) and step > 0 and float(step).is_integer():
         step_int = int(step)
         if maximum is not None:
-            return math.floor(maximum / step_int) * step_int
+            return _round_down(maximum, step_int)
         if minimum is not None:
-            first = math.ceil(minimum / step_int) * step_int
+            first = _round_up(minimum, step_int)
             return first + max(1, 1000 // step_int) * step_int
         return max(1, 1000 // step_int) * step_int
 
