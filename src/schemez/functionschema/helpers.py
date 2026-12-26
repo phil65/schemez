@@ -244,6 +244,8 @@ def _resolve_with_typevars(
     resolver: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
     """Resolve `key` with `type_params -> args` bound in `ctx.type_vars` and cycle tracking."""
+    if key in ctx.recursive:
+        return {"$ref": f"#/$defs/{ctx.def_name(key)}"}
     if key in ctx.stack:
         ctx.recursive.add(key)
         return {"$ref": f"#/$defs/{ctx.def_name(key)}"}
