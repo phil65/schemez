@@ -461,3 +461,33 @@ if __name__ == "__main__":
     test_const_constraint()
     test_enum_type()
     test_enum_with_default()
+
+
+def test_field_config_is_applied_without_mutating_json_schema_extra():
+    extra = {"format": "email"}
+    field = SchemaField(
+        type="str",
+        examples=["alice@example.com"],
+        field_config={"alias": "emailAddress", "exclude": True},
+        json_schema_extra=extra,
+    )
+    schema_def = InlineSchemaDef(description="User", fields={"email": field})
+
+    model = schema_def.get_schema()
+
+    assert model.model_fields["email"].alias == "emailAddress"
+    assert model.model_fields["email"].exclude is True
+    assert field.json_schema_extra == {"format": "email"}
+    assert extra == {"format": "email"}
+    assert model.model_json_schema()["properties"]["emailAddress"]["examples"] == [
+        "alice@example.com"
+    ]
+
+
+def test_examples_do_not_mutate_schema_field_json_schema_extra():
+    field = SchemaField(type="str", examples=["alice"])
+    schema_def = InlineSchemaDef(description="User", fields={"name": field})
+
+    schema_def.get_schema()
+
+    assert field.json_schema_extra is None

@@ -418,19 +418,15 @@ class InlineSchemaDef(BaseSchemaDef):
                 if value is not None:
                     field_constraints[constraint] = value
 
+            json_extra = dict(field.json_schema_extra or {})
             if field.examples:
-                if field.json_schema_extra is None:
-                    field.json_schema_extra = {}
-                field.json_schema_extra["examples"] = field.examples
+                json_extra["examples"] = field.examples
 
-            if field.json_schema_extra:
-                field_constraints["json_schema_extra"] = field.json_schema_extra
+            if json_extra:
+                field_constraints["json_schema_extra"] = json_extra
 
             if field.dependent_required or field.dependent_schema:
-                if field.json_schema_extra is None:
-                    field_constraints["json_schema_extra"] = {}
-
-                json_extra = field_constraints.get("json_schema_extra", {})
+                json_extra = field_constraints.setdefault("json_schema_extra", {})
                 if field.dependent_required:
                     if "dependentRequired" not in json_extra:
                         json_extra["dependentRequired"] = {}
@@ -444,7 +440,9 @@ class InlineSchemaDef(BaseSchemaDef):
                 field_constraints["json_schema_extra"] = json_extra
 
             field_constraints.update(field.constraints)  # Add any additional constraints
-            field_info = Field(description=field.description, **field_constraints)
+            field_constraints.update(field.field_config or {})
+            field_constraints.setdefault("description", field.description)
+            field_info = Field(**field_constraints)
             fields[name] = (python_type, field_info)
 
             # Collect model-level dependencies for JSON Schema
