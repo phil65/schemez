@@ -1,12 +1,23 @@
 """Tests for markdown conversion functionality."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import Field, Tag
+from pydantic import (
+    AliasChoices,
+    ConfigDict,
+    Field,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    Tag,
+    field_validator,
+)
+import pytest
 
 from schemez import Schema
 from schemez.markdown import (
     DEFAULT_TEMPLATE,
+    _process_secret_str,
     instance_to_markdown,
     model_to_markdown,
     model_union_to_markdown,
@@ -373,3 +384,180 @@ def test_markdown_table_escapes_pipes_newlines_unions_and_honors_include_default
     yaml_md = instance_to_markdown(Config(), display_mode="yaml", as_listitem=False)
     assert "name: null  # First line." in yaml_md
     assert "  size: 1  # Size in cm." in yaml_md
+
+
+def _extract_yaml_block(markdown: str) -> str:
+    return markdown.split("```")[1].split("\n", 1)[1]
+
+
+def test_markdown_yaml_uses_aliases_with_comments_and_roundtrips() -> None:
+    """YAML markdown docs use validation input names so comments attach and examples validate."""
+
+    class Child(Schema):
+        child_name: str = Field(default="kid", alias="childName", description="Child label")
+
+    class Config(Schema):
+        user_name: str = Field(default="nobody", alias="userName", description="Who it is")
+        port: int = Field(default=1, description="Port number")
+        alt_key: str = Field(
+            default="a",
+            validation_alias=AliasChoices("altKey", "alt"),
+            description="Alt key",
+        )
+        out_only: str = Field(
+            default="x",
+            serialization_alias="outOnly",
+            description="Serialization alias only",
+        )
+        child: Child = Field(default_factory=Child, alias="childConfig", description="Nested child")
+        children: list[Child] = Field(default_factory=list, alias="childList")
+
+    inst = Config(
+        userName="phil",
+        port=8080,
+        altKey="k",
+        out_only="y",
+        childConfig=Child(childName="ada"),
+        childList=[Child(childName="bob")],
+    )
+    inst_md = instance_to_markdown(inst, display_mode="yaml", as_listitem=False)
+    assert "userName: phil  # Who it is" in inst_md
+    assert "port: 8080  # Port number" in inst_md
+    assert "altKey: k  # Alt key" in inst_md
+    assert "out_only: y  # Serialization alias only" in inst_md
+    assert "childConfig:  # Nested child" in inst_md
+    assert "  childName: ada  # Child label" in inst_md
+    assert "user_name:" not in inst_md
+    assert "child_name:" not in inst_md
+    assert Config.from_yaml(_extract_yaml_block(inst_md)) == inst
+
+    model_md = model_to_markdown(Config, display_mode="yaml", as_listitem=False)
+    assert "userName: nobody  # Who it is" in model_md
+    assert "port: 1  # Port number" in model_md
+    assert "childConfig:  # Nested child" in model_md
+    assert "  childName: kid  # Child label" in model_md
+    assert "user_name:" not in model_md
+    assert Config.from_yaml(_extract_yaml_block(model_md)) == Config()
+
+
+def test_markdown_yaml_respects_validate_by_alias_false() -> None:
+    class Config(Schema):
+        model_config = ConfigDict(validate_by_alias=False)
+
+        user_name: str = Field(default="nobody", alias="userName", description="Who it is")
+
+    inst_md = instance_to_markdown(Config(user_name="phil"), display_mode="yaml", as_listitem=False)
+    assert "user_name: phil  # Who it is" in inst_md
+    assert "userName:" not in inst_md
+    assert Config.from_yaml(_extract_yaml_block(inst_md)) == Config(user_name="phil")
+
+
+@pytest.mark.parametrize("serialization_mode", ["python", "json"])
+def test_instance_to_markdown_yaml_masks_secrets(
+    serialization_mode: Literal["json", "python"],
+) -> None:
+    """instance_to_markdown masks SecretStr/SecretBytes/Secret and never leaks values."""
+
+    class Provider(Schema):
+        api_key: SecretStr = Field(alias="apiKey", description="Provider key")
+
+    class Cfg(Schema):
+        name: str = "demo"
+        api_key: SecretStr | None = None
+        raw_bytes: SecretBytes | None = None
+        pin: Secret[int] | None = None
+        provider: Provider | None = Field(default=None, alias="providerCfg")
+        keys: list[SecretStr] = Field(default_factory=list)
+        by_id: dict[int, SecretStr] = Field(default_factory=dict)
+
+    inst = Cfg(
+        api_key=SecretStr("SUPER-SECRET"),
+        raw_bytes=SecretBytes(b"BYTES-SECRET"),
+        pin=Secret(123456),
+        providerCfg=Provider(apiKey=SecretStr("NESTED-SECRET")),
+        keys=[SecretStr("LIST-SECRET")],
+        by_id={1: SecretStr("DICT-SECRET")},
+    )
+    md = instance_to_markdown(
+        inst,
+        display_mode="yaml",
+        serialization_mode=serialization_mode,
+        mask_value="REDACTED",
+        as_listitem=False,
+    )
+    for leaked in (
+        "SUPER-SECRET",
+        "BYTES-SECRET",
+        "123456",
+        "NESTED-SECRET",
+        "LIST-SECRET",
+        "DICT-SECRET",
+        "**********",
+        "!!python/object",
+    ):
+        assert leaked not in md
+    assert "api_key: REDACTED" in md
+    assert "raw_bytes: REDACTED" in md
+    assert "pin: REDACTED" in md
+    assert "  apiKey: REDACTED  # Provider key" in md
+    assert "- REDACTED" in md
+
+    default_mask_md = instance_to_markdown(
+        Cfg(api_key=SecretStr("SUPER-SECRET")),
+        display_mode="yaml",
+        serialization_mode=serialization_mode,
+        as_listitem=False,
+    )
+    assert "SUPER-SECRET" not in default_mask_md
+    assert "!ENV ENV_VAR_NAME" in default_mask_md
+
+    unset_md = instance_to_markdown(
+        Cfg(),
+        display_mode="yaml",
+        serialization_mode=serialization_mode,
+        mask_value="REDACTED",
+        as_listitem=False,
+    )
+    assert "api_key: null" in unset_md
+
+
+def test_model_to_markdown_yaml_masks_nested_secrets_on_model_construct_fallback() -> None:
+    """Nested SecretStr fields are masked even when model_validate falls back to model_construct."""
+
+    class Leaf(Schema):
+        token: SecretStr = Field(alias="apiToken", description="Leaf token")
+        optional_token: SecretStr | None = Field(default=None, description="Optional token")
+
+    class Root(Schema):
+        name: str = Field(alias="rootName", description="Root name")
+        leaf: Leaf = Field(alias="leafCfg", description="Nested leaf")
+        leaves: list[Leaf] = Field(default_factory=list)
+
+        @field_validator("name")
+        @classmethod
+        def _reject(cls, v: str) -> str:
+            raise ValueError("force model_construct fallback")
+
+    md = model_to_markdown(
+        Root,
+        display_mode="yaml",
+        mode="maximal",
+        mask_value="MASKED",
+        as_listitem=False,
+    )
+    assert "rootName:" in md
+    assert "leafCfg:  # Nested leaf" in md
+    assert "  apiToken: MASKED  # Leaf token" in md
+    assert "  optional_token: MASKED  # Optional token" in md
+
+    # Direct _process_secret_str also recurses into nested models
+    processed = _process_secret_str(
+        {"name": "x", "leaf": {"token": "raw", "optional_token": None}, "leaves": [{"token": "r"}]},
+        Root,
+        mask_value="MASKED",
+    )
+    assert processed == {
+        "name": "x",
+        "leaf": {"token": "MASKED", "optional_token": "MASKED"},
+        "leaves": [{"token": "MASKED"}],
+    }

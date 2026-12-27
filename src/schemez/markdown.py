@@ -1,5 +1,7 @@
 """Schema to Markdown conversion utilities."""
 
+import collections.abc
+import dataclasses
 import importlib
 import inspect
 import re
@@ -118,28 +120,304 @@ def _clean_markdown(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
+def _unwrap_union_annotation(annotation: Any) -> Any:
+    """Resolve aliases and metadata around annotations and unions."""
+    seen: set[int] = set()
+    while id(annotation) not in seen:
+        seen.add(id(annotation))
+        if isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
+        elif get_origin(annotation) is Annotated:
+            args = get_args(annotation)
+            if not args:
+                break
+            annotation = args[0]
+        else:
+            break
+    return annotation
+
+
+def _is_secret_annotation(annotation: Any, _seen: frozenset[int] = frozenset()) -> bool:
+    """Return True if an annotation represents a Pydantic secret type (or Optional thereof)."""
+    from pydantic import RootModel, Secret, SecretBytes, SecretStr
+
+    annotation = _unwrap_union_annotation(annotation)
+    ann_id = id(annotation)
+    if ann_id in _seen:
+        return False
+    seen = _seen | {ann_id}
+
+    if annotation in {Secret, SecretStr, SecretBytes}:
+        return True
+    origin = get_origin(annotation)
+    if origin is Secret:
+        return True
+    if (
+        inspect.isclass(annotation)
+        and issubclass(annotation, RootModel)
+        and "root" in annotation.model_fields
+    ):
+        return _is_secret_annotation(annotation.model_fields["root"].annotation, seen)
+    if origin in {Union, types.UnionType}:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return bool(non_none) and all(_is_secret_annotation(arg, seen) for arg in non_none)
+    return False
+
+
+def _extract_model_types(annotation: Any) -> list[type[BaseModel]]:
+    """Extract candidate BaseModel subclasses directly named by an annotation (or Union)."""
+    from pydantic import BaseModel, RootModel
+
+    annotation = _unwrap_union_annotation(annotation)
+    if (
+        inspect.isclass(annotation)
+        and issubclass(annotation, BaseModel)
+        and not issubclass(annotation, RootModel)
+    ):
+        return [annotation]
+    if get_origin(annotation) in {Union, types.UnionType}:
+        models: list[type[BaseModel]] = []
+        for arg in get_args(annotation):
+            if arg is not type(None):
+                models.extend(_extract_model_types(arg))
+        return models
+    return []
+
+
+def _get_sequence_item_annotation(annotation: Any, index: int) -> Any:
+    """Return the element annotation for a sequence, set, or tuple annotation."""
+    annotation = _unwrap_union_annotation(annotation)
+    origin = get_origin(annotation)
+    if origin in {Union, types.UnionType}:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return _get_sequence_item_annotation(non_none[0], index) if len(non_none) == 1 else None
+    args = get_args(annotation)
+    if not args:
+        return None
+    if origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:  # noqa: PLR2004
+            return args[0]
+        return args[index] if index < len(args) else None
+    if inspect.isclass(origin) and issubclass(
+        origin, (collections.abc.Sequence, collections.abc.Set)
+    ):
+        return args[0]
+    return None
+
+
+def _get_mapping_value_annotation(annotation: Any) -> Any:
+    """Return the value annotation for a mapping annotation."""
+    annotation = _unwrap_union_annotation(annotation)
+    origin = get_origin(annotation)
+    if origin in {Union, types.UnionType}:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return _get_mapping_value_annotation(non_none[0])
+        return None
+    args = get_args(annotation)
+    if (
+        inspect.isclass(origin) and issubclass(origin, collections.abc.Mapping) and len(args) >= 2  # noqa: PLR2004
+    ):
+        return args[1]
+    return None
+
+
+def _field_lookup(model: type[BaseModel]) -> dict[str, tuple[str, Any]]:
+    """Map both Python field names and validation input names to `(field_name, field_info)`."""
+    from schemez.functionschema.helpers import _input_name
+
+    lookup: dict[str, tuple[str, Any]] = {}
+    for fname, finfo in model.model_fields.items():
+        lookup[fname] = (fname, finfo)
+        lookup[_input_name(model, fname, finfo)] = (fname, finfo)
+    return lookup
+
+
+def _select_candidate_model(
+    models: list[type[BaseModel]],
+    keys: collections.abc.Iterable[Any],
+) -> tuple[type[BaseModel], dict[str, tuple[str, Any]]]:
+    """Pick the candidate model whose fields match the most keys."""
+    if len(models) == 1:
+        return models[0], _field_lookup(models[0])
+    key_set = set(keys)
+    best_model = models[0]
+    best_lookup = _field_lookup(best_model)
+    best_score = sum(1 for k in key_set if k in best_lookup)
+    for candidate in models[1:]:
+        lookup = _field_lookup(candidate)
+        score = sum(1 for k in key_set if k in lookup)
+        if score > best_score:
+            best_model, best_lookup, best_score = candidate, lookup, score
+    return best_model, best_lookup
+
+
+def _raw_mapping_values(
+    data: collections.abc.Mapping[Any, Any],
+    value: Any,
+) -> dict[Any, Any]:
+    """Extract raw field/item values corresponding to keys of a dumped mapping."""
+    from pydantic import BaseModel
+
+    if isinstance(value, BaseModel):
+        fields = type(value).model_fields
+        computed = type(value).model_computed_fields
+        extra = value.model_extra or {}
+        raw: dict[Any, Any] = {}
+        for key in data:
+            if isinstance(key, str) and (key in fields or key in computed) and hasattr(value, key):
+                raw[key] = getattr(value, key)
+            elif key in extra:
+                raw[key] = extra[key]
+        return raw
+    if isinstance(value, collections.abc.Mapping):
+        by_str = {str(k): v for k, v in value.items()}
+        by_position = (
+            dict(zip(data, value.values(), strict=True)) if len(data) == len(value) else {}
+        )
+        return by_str | by_position | {key: value[key] for key in data if key in value}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            key: getattr(value, key) for key in data if isinstance(key, str) and hasattr(value, key)
+        }
+    return {}
+
+
 def _get_secret_fields(model: type[BaseModel]) -> set[str]:
-    """Get field names that are SecretStr types.
+    """Get field names that are secret types.
 
     Args:
         model: Pydantic model class
 
     Returns:
-        Set of field names that are SecretStr or Optional[SecretStr]
+        Set of field names that are Secret / SecretStr / SecretBytes (or Optional thereof)
     """
-    from pydantic import SecretStr
+    return {
+        field_name
+        for field_name, field_info in model.model_fields.items()
+        if _is_secret_annotation(field_info.annotation)
+    }
 
-    secret_fields = set()
-    for field_name, field_info in model.model_fields.items():
-        annotation = field_info.annotation
-        # Check if field is SecretStr or Optional[SecretStr]
-        if annotation is SecretStr:
-            secret_fields.add(field_name)
-        elif get_origin(annotation) is Union:
-            args = get_args(annotation)
-            if SecretStr in args:
-                secret_fields.add(field_name)
-    return secret_fields
+
+def _prepare_yaml_data(
+    data: Any,
+    value: Any,
+    annotation: Any = None,
+    *,
+    mask_value: str | None = None,
+    mask_secret_annotations: bool = False,
+    rename_aliases: bool = True,
+) -> Any:
+    """Prepare dumped model data for YAML markdown output.
+
+    Replaces `Secret` / `SecretStr` / `SecretBytes` values with `mask_value` (and when
+    `mask_secret_annotations=True`, masks fields annotated as secret types including
+    nested models created via `model_construct`). When `rename_aliases=True`, writes model
+    fields under their validation input name so comments attach and examples validate.
+    """
+    from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr
+
+    from schemez.functionschema.helpers import _input_name
+
+    secret_types = (Secret, SecretStr, SecretBytes)
+    resolved_mask = mask_value if mask_value is not None else "!ENV ENV_VAR_NAME"
+
+    def prepare(curr_data: Any, curr_value: Any, curr_ann: Any) -> Any:  # noqa: PLR0911
+        while isinstance(curr_value, RootModel):
+            curr_value = curr_value.root
+        unwrapped_ann = _unwrap_union_annotation(curr_ann) if curr_ann is not None else None
+        if (
+            inspect.isclass(unwrapped_ann)
+            and issubclass(unwrapped_ann, RootModel)
+            and "root" in unwrapped_ann.model_fields
+        ):
+            unwrapped_ann = unwrapped_ann.model_fields["root"].annotation
+
+        if isinstance(curr_value, secret_types) or isinstance(curr_data, secret_types):
+            return resolved_mask
+        if (
+            mask_secret_annotations
+            and unwrapped_ann is not None
+            and _is_secret_annotation(unwrapped_ann)
+        ):
+            return resolved_mask
+
+        if isinstance(curr_data, collections.abc.Mapping):
+            raw_values = _raw_mapping_values(curr_data, curr_value)
+            if isinstance(curr_value, BaseModel):
+                cls = type(curr_value)
+                fields = cls.model_fields
+                result: dict[Any, Any] = {}
+                for key, item in curr_data.items():
+                    field = fields.get(key)
+                    field_ann = field.annotation if field is not None else None
+                    prepared = prepare(item, raw_values.get(key, item), field_ann)
+                    out_key = _input_name(cls, key, field) if (rename_aliases and field) else key
+                    result[out_key] = prepared
+                return result
+
+            if (
+                mask_secret_annotations
+                and unwrapped_ann is not None
+                and (candidates := _extract_model_types(unwrapped_ann))
+            ):
+                cls, lookup = _select_candidate_model(candidates, curr_data.keys())
+                result = {}
+                for key, item in curr_data.items():
+                    matched = lookup.get(key)
+                    if matched is not None:
+                        fname, field = matched
+                        prepared = prepare(item, raw_values.get(key, item), field.annotation)
+                        out_key = _input_name(cls, fname, field) if rename_aliases else key
+                    else:
+                        prepared = prepare(item, raw_values.get(key, item), None)
+                        out_key = key
+                    result[out_key] = prepared
+                return result
+
+            val_ann = (
+                _get_mapping_value_annotation(unwrapped_ann) if unwrapped_ann is not None else None
+            )
+            return {
+                (resolved_mask if isinstance(key, secret_types) else key): prepare(
+                    item, raw_values.get(key, item), val_ann
+                )
+                for key, item in curr_data.items()
+            }
+
+        if isinstance(curr_data, collections.abc.Set):
+            elem_ann = (
+                _get_sequence_item_annotation(unwrapped_ann, 0)
+                if unwrapped_ann is not None
+                else None
+            )
+            items = [prepare(item, item, elem_ann) for item in curr_data]
+            hashable = all(isinstance(i, collections.abc.Hashable) for i in items)
+            return set(items) if hashable else items
+
+        if isinstance(curr_data, collections.abc.Sequence) and not isinstance(
+            curr_data, str | bytes | bytearray
+        ):
+            paired = (
+                isinstance(curr_value, collections.abc.Collection)
+                and not isinstance(curr_value, str | bytes | bytearray | collections.abc.Mapping)
+                and len(curr_value) == len(curr_data)
+            )
+            raw_items = curr_value if paired else curr_data
+            return [
+                prepare(
+                    d,
+                    raw,
+                    _get_sequence_item_annotation(unwrapped_ann, idx)
+                    if unwrapped_ann is not None
+                    else None,
+                )
+                for idx, (d, raw) in enumerate(zip(curr_data, raw_items, strict=True))
+            ]
+
+        return curr_data
+
+    return prepare(data, value, annotation)
 
 
 def _process_secret_str(
@@ -155,22 +433,14 @@ def _process_secret_str(
     Returns:
         Data with SecretStr objects converted to strings
     """
-    from pydantic import SecretStr
-
-    mask_value = mask_value or "!ENV ENV_VAR_NAME"
-    if isinstance(data, SecretStr):
-        return mask_value
-    if isinstance(data, dict) and model is not None:
-        secret_fields = _get_secret_fields(model)
-        return {
-            k: mask_value if k in secret_fields else _process_secret_str(v, mask_value=mask_value)
-            for k, v in data.items()
-        }
-    if isinstance(data, dict):
-        return {k: _process_secret_str(v, mask_value=mask_value) for k, v in data.items()}
-    if isinstance(data, list):
-        return [_process_secret_str(item, mask_value=mask_value) for item in data]
-    return data
+    return _prepare_yaml_data(
+        data,
+        data,
+        model,
+        mask_value=mask_value,
+        mask_secret_annotations=model is not None,
+        rename_aliases=False,
+    )
 
 
 def _resolve_type_name(type_schema: dict[str, Any], defs: dict[str, Any]) -> str:  # noqa: PLR0911
@@ -537,6 +807,7 @@ def model_to_markdown(
             exclude_defaults=exclude_defaults,
             exclude_unset=exclude_unset,
             mode="python",
+            by_alias=False,
         )
 
         # Filter out synthetic example_name field added by generator
@@ -544,9 +815,14 @@ def model_to_markdown(
             yaml_data.pop("example_name", None)
             yaml_data.pop("example_name_", None)  # In case of collision
 
-        # Convert SecretStr objects to masked strings
-        if isinstance(yaml_data, dict):
-            yaml_data = _process_secret_str(yaml_data, model, mask_value=mask_value)
+        # Convert secret values to masked strings and rename fields to validation aliases
+        yaml_data = _prepare_yaml_data(
+            yaml_data,
+            instance,
+            model,
+            mask_value=mask_value,
+            mask_secret_annotations=True,
+        )
 
         # Apply wrapping options
         if as_listitem:
@@ -692,12 +968,22 @@ def instance_to_markdown(
             exclude_defaults=exclude_defaults_yaml,
             exclude_unset=exclude_unset,
             mode=serialization_mode,
+            by_alias=False,
         )
 
         # Filter out synthetic example_name field added by generator
         if isinstance(yaml_data, dict):
             yaml_data.pop("example_name", None)
             yaml_data.pop("example_name_", None)  # In case of collision
+
+        # Convert secret values to masked strings and rename fields to validation aliases
+        yaml_data = _prepare_yaml_data(
+            yaml_data,
+            instance,
+            type(instance),
+            mask_value=mask_value,
+            mask_secret_annotations=False,
+        )
 
         # Apply wrapping options
         if as_listitem:
@@ -768,20 +1054,6 @@ def instance_to_markdown(
         result = result.rstrip() + "\n" + values_md
 
     return result
-
-
-def _unwrap_union_annotation(annotation: Any) -> Any:
-    """Resolve aliases and metadata around unions and their members."""
-    seen: set[int] = set()
-    while id(annotation) not in seen:
-        seen.add(id(annotation))
-        if isinstance(annotation, TypeAliasType):
-            annotation = annotation.__value__
-        elif get_origin(annotation) is Annotated:
-            annotation = get_args(annotation)[0]
-        else:
-            break
-    return annotation
 
 
 def model_union_to_markdown(
