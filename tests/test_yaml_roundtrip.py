@@ -82,10 +82,10 @@ CASES: list[tuple[Any, Any]] = [
 def test_values_come_back(annotation: Any, value: Any, tmp_path: Path) -> None:
     model = create_model("Config", __base__=Schema, x=(annotation, ...))
     instance = model(x=value)
-    text = instance.model_dump_yaml()
+    text = instance.model_dump_yaml(include_secrets=True)
     assert yamling.load_yaml(text, mode="safe")  # nothing only Python can read
     assert model.from_yaml(text).x == value
-    instance.save(tmp_path / "config.yaml")
+    instance.save(tmp_path / "config.yaml", include_secrets=True)
     assert model.from_yaml((tmp_path / "config.yaml").read_text()) == instance
 
 

@@ -1,9 +1,12 @@
 """Tests for YAML with comments functionality."""
 
+from collections import deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel, SecretStr, computed_field
 import pytest
+import yaml
 
 from schemez.schema import Schema
 
@@ -412,3 +415,121 @@ def test_saved_file_has_no_null_for_a_default_of_none(tmp_path: Path) -> None:
     assert loaded.by_name == {"a": item, "b": None}
     assert loaded.items == [item]
     assert loaded.pair == (None, item)
+
+
+def test_secrets_omitted_by_default_and_plain_when_included(tmp_path: Path) -> None:
+    class Provider(Schema):
+        api_key: SecretStr | None = None
+
+    class App(Schema):
+        name: str = "demo"
+        provider: Provider = Provider()
+
+    app = App(provider=Provider(api_key=SecretStr("REAL-KEY")))
+    for mode in ("python", "json"):
+        dumped = app.model_dump_yaml(mode=mode)
+        assert "REAL-KEY" not in dumped
+        assert "**********" not in dumped
+        assert yaml.safe_load(dumped) == {"name": "demo", "provider": {}}
+
+    dumped_with_secrets = app.model_dump_yaml(include_secrets=True)
+    assert yaml.safe_load(dumped_with_secrets) == {
+        "name": "demo",
+        "provider": {"api_key": "REAL-KEY"},
+    }
+    assert App.from_yaml(dumped_with_secrets) == app
+
+    path = tmp_path / "app.yml"
+    app.save(path)
+    assert "REAL-KEY" not in path.read_text("utf-8")
+    assert yaml.safe_load(path.read_text("utf-8")) == {"name": "demo", "provider": {}}
+
+
+@pytest.mark.parametrize("mode", ["python", "json"])
+def test_secrets_in_any_container_are_omitted_or_plain(mode: Literal["python", "json"]) -> None:
+    secret = SecretStr("REAL-KEY")
+
+    class Provider(Schema):
+        api_key: SecretStr | None = Field(default=None, alias="apiKey")
+
+    @dataclass
+    class Login:
+        password: SecretStr | None = None
+        user: str = "me"
+
+    class App(Schema):
+        model_config = ConfigDict(extra="allow")
+
+        by_id: dict[int, SecretStr] = Field(default={})
+        providers: dict[int, Provider] = Field(default={})
+        login: Login = Field(default_factory=Login)
+        unique: set[SecretStr] = Field(default=set())
+        queue: deque[SecretStr] = Field(default_factory=deque)
+
+    app = App(
+        by_id={1: secret},
+        providers={2: Provider(apiKey=secret)},
+        login=Login(password=secret),
+        unique={secret},
+        queue=deque([secret]),
+        extra={"keys": [secret]},  # ty: ignore[unknown-argument]
+    )
+    text = app.model_dump_yaml(mode=mode)
+    assert "REAL-KEY" not in text
+    assert "***" not in text
+
+    plain = yaml.safe_load(app.model_dump_yaml(mode=mode, include_secrets=True))
+    assert list(plain["by_id"].values()) == ["REAL-KEY"]
+    assert list(plain["providers"].values()) == [{"apiKey": "REAL-KEY"}]
+    assert plain["login"] == {"password": "REAL-KEY", "user": "me"}
+    assert list(plain["unique"]) == plain["queue"] == ["REAL-KEY"]
+    assert plain["extra"] == {"keys": ["REAL-KEY"]}
+
+
+def test_computed_secrets_are_omitted() -> None:
+    class App(Schema):
+        name: str = "demo"
+
+        @computed_field
+        @property
+        def tokens(self) -> list[SecretStr]:
+            return [SecretStr("REAL-KEY")]
+
+    for mode in ("python", "json"):
+        assert yaml.safe_load(App().model_dump_yaml(mode=mode)) == {"name": "demo"}
+
+
+def test_sequences_with_omitted_secrets_are_not_shortened(tmp_path: Path) -> None:
+    class Token(RootModel[SecretStr]):
+        pass
+
+    class App(Schema):
+        login: tuple[str, SecretStr] = ("me", SecretStr(""))
+        names: list[str] = Field(default=[])
+        keys: list[SecretStr] = Field(default=[])
+        token: Token = Token(SecretStr(""))
+
+    secret = SecretStr("REAL-KEY")
+    app = App(login=("you", secret), names=["a"], keys=[secret], token=Token(secret))
+    app.save(tmp_path / "app.yml")
+    text = (tmp_path / "app.yml").read_text("utf-8")
+    assert yaml.safe_load(text) == {"names": ["a"]}
+    assert App.from_yaml(text) == App(names=["a"])
+    assert App.from_yaml(app.model_dump_yaml(include_secrets=True)) == app
+
+
+def test_aliased_schema_roundtrips_yaml_and_keeps_comments(tmp_path: Path) -> None:
+    class Config(Schema):
+        user_name: str = Field(default="nobody", alias="userName", description="Who it is")
+        port: int = 1
+
+    config = Config.from_yaml("userName: phil")
+    commented = config.model_dump_yaml(comments=True)
+    assert "userName: phil  # Who it is" in commented
+    assert Config.from_yaml(commented) == config
+
+    path = tmp_path / "config.yaml"
+    config.save(path)
+    assert Config.from_yaml(path.read_text("utf-8")) == config
+    # Legacy files written with field names remain loadable
+    assert Config.from_yaml("user_name: phil\nport: 2\n") == Config(userName="phil", port=2)
