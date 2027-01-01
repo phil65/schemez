@@ -89,9 +89,22 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             ):
                 json_schema = _merge_all_of(json_schema)
                 if not (properties := json_schema.get("properties") or {}):
-                    logger.warning(
-                        "Only request bodies with properties are supported, %s has no body", op_id
-                    )
+                    if _is_whole_body(json_schema):
+                        # Arrays, plain values and oneOf/anyOf are sent whole as one argument
+                        body_name = unique_name("body", {p.get("name") for p in params})
+                        params.append({
+                            "name": body_name,
+                            "in": "body",
+                            "raw_body": True,
+                            "required": bool(request_body.get("required")),
+                            "schema": json_schema,
+                            "description": json_schema.get("description", ""),
+                        })
+                    else:
+                        logger.warning(
+                            "Only request bodies with properties are supported, %s has no body",
+                            op_id,
+                        )
                 for name, prop in properties.items():
                     if isinstance(prop, dict):
                         schema = _merge_all_of(prop)
@@ -114,6 +127,14 @@ def parse_operations(paths: dict[str, Any]) -> dict[str, dict[str, Any]]:
             }
 
     return operations
+
+
+def _is_whole_body(schema: dict[str, Any]) -> bool:
+    """Whether a body schema without properties is a value to send as it is."""
+    body_type = schema.get("type")
+    if isinstance(body_type, str) and body_type != "object":
+        return True
+    return isinstance(schema.get("oneOf") or schema.get("anyOf"), list)
 
 
 def _find_body_schema(content: dict[str, Any]) -> dict[str, Any] | None:
