@@ -156,11 +156,7 @@ def test_mistakes_in_a_request_body(schema: dict[str, Any], expected: dict[str, 
 
 @pytest.mark.parametrize(
     "schema",
-    [
-        {"type": "array", "items": {"type": "string"}},
-        {"oneOf": [{"type": "string"}, {"type": "integer"}]},
-        {"allOf": [{"$ref": "#/components/schemas/Cyclic"}]},
-    ],
+    [{"allOf": [{"$ref": "#/components/schemas/Cyclic"}]}],
 )
 def test_unsupported_request_body_is_logged(
     schema: dict[str, Any], caplog: pytest.LogCaptureFixture

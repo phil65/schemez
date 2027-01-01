@@ -374,3 +374,57 @@ def test_create_schema_for_openapi_operation() -> None:
     hdr_schema = factory.create_schema("hdr", ops["hdr"])
     assert list(hdr_schema.parameters["properties"]) == ["query", "X-Request-Id"]
     assert hdr_schema.required == ["query"]
+
+
+async def test_non_object_request_bodies_are_sent_whole() -> None:
+    """Arrays, oneOf and plain values have no properties: send one `body` argument."""
+    calls: list[dict[str, Any]] = []
+
+    async def handler(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return kwargs
+
+    def post(op_id: str, schema: dict[str, Any], *, required: bool = True) -> dict[str, Any]:
+        body = {"required": required, "content": {"application/json": {"schema": schema}}}
+        return {"post": {"operationId": op_id, "requestBody": body, "responses": {}}}
+
+    obj = {"type": "object", "properties": {"name": {"type": "string"}}}
+    paths = {
+        "/array": post("array", {"type": "array", "items": {"type": "string"}}),
+        "/one_of": post("one_of", {"oneOf": [obj, {"type": "string"}]}, required=False),
+        "/text": post("text", {"type": "string"}),
+    }
+    ops = parse_operations(paths)
+    factory = OpenAPICallableFactory({}, handler)
+
+    for op_id in ("array", "one_of", "text"):
+        assert [(p["name"], p["in"]) for p in ops[op_id]["parameters"]] == [("body", "body")]
+    assert ops["array"]["parameters"][0]["required"] is True
+    assert ops["one_of"]["parameters"][0]["required"] is False
+
+    array_fn = factory.create_callable("array", ops["array"])
+    assert (await array_fn(body=["a", "b"]))["body"] == ["a", "b"]
+    with pytest.raises(ValueError, match="body"):
+        await array_fn()
+    one_of_fn = factory.create_callable("one_of", ops["one_of"])
+    assert (await one_of_fn(body="x"))["body"] == "x"
+    assert (await one_of_fn())["body"] is None
+
+
+def test_raw_body_name_does_not_clash_with_a_parameter() -> None:
+    paths = {
+        "/items/{body}": {
+            "put": {
+                "operationId": "put_item",
+                "parameters": [
+                    {"name": "body", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "requestBody": {
+                    "content": {"application/json": {"schema": {"type": "array", "items": {}}}}
+                },
+                "responses": {},
+            }
+        }
+    }
+    names = [p["name"] for p in parse_operations(paths)["put_item"]["parameters"]]
+    assert names == ["body", "body_2"]
